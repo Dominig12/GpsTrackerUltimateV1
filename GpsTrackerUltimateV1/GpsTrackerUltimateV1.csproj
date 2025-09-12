@@ -1,0 +1,27 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>WinExe</OutputType>
+		<TargetFramework>net8.0-windows</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<UseWPF>true</UseWPF>
+	</PropertyGroup>
+
+	<ItemGroup>
+	  <PackageReference Include="IKVM" Version="8.13.2" />
+	</ItemGroup>
+
+	<ItemGroup>
+<!--		<IkvmReference Include="java-pack/byond-dme-parser-0.4.jar" />-->
+		<IkvmReference Include="java-pack/byond-dmi-util-2.1.jar" />
+		<IkvmReference Include="java-pack/byond-dmm-util-1.1.jar" />
+<!--		<IkvmReference Include="java-pack/dmm-io-1.5.jar" />-->
+<!--		<IkvmReference Include="java-pack/EvalEx-2.0.jar" />-->
+<!--		<IkvmReference Include="java-pack/junit-4.12.jar" />-->
+<!--		<IkvmReference Include="java-pack/lombok-1.18.20.jar" />-->
+<!--		<IkvmReference Include="java-pack/minimal-json-0.9.4.jar" />-->
+<!--		<IkvmReference Include="java-pack/mockito-all-1.10.19.jar" />-->
+	</ItemGroup>
+
+</Project>
