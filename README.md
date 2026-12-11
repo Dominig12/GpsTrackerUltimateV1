@@ -11,3 +11,5 @@ Unified WPF prototype based on GpsTrackerUltimateV1 and TelepadGuru. Requires Wi
 Map rendering uses the existing IKVM DME/DMM parser, serialized background region drawing, viewport chunk eviction and a local disk PNG cache keyed by source file metadata. Clear %LOCALAPPDATA%/GpsTrackerUltimate/map-v1 to force regeneration. Map layer orientation and renderer output need validation against known in-game coordinates. No hidden game state is fetched. No keys are persisted.
 
 Build: dotnet build GpsTrackerUltimateV1.sln -c Release. Windows CI verifies build after NuGet publication. Live BYOND action and visual validation remain required.
+
+Live integration: console discovery refreshes every two seconds; GPS and console datasets reconnect via the SDK. Stand on the physical pad and explicitly use current GPS as origin, plan a jump, perform it manually, and use current GPS as landing after the GPS update. Check that the selected GPS is the one you carried. Console dispatch and observed server messages are reported separately; never automatically retry teleports. Identical repeated console messages may leave the outcome unconfirmed.

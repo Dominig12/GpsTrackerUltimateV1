@@ -28,16 +28,19 @@
     <Button Content="Connect / reconnect" Click="Connect" Margin="0,6"/>
     <TextBlock x:Name="ConnectionStatus" TextWrapping="Wrap"/>
     <TextBlock Text="GPS source" Margin="0,12,0,2"/><ComboBox x:Name="GpsSources" SelectionChanged="GpsChanged"/>
+    <TextBlock x:Name="GpsPosition" TextWrapping="Wrap" Margin="0,3"/>
     <ListBox x:Name="Signals" Height="110" SelectionChanged="SignalSelected"/>
     <TextBlock Text="TELEPAD" FontWeight="Bold" FontSize="18" Margin="0,12,0,0"/>
     <Button Content="Refresh console targets" Click="RefreshTargets" Margin="0,4"/>
     <ComboBox x:Name="Targets" SelectionChanged="TargetChanged"/>
     <TextBlock x:Name="ConsoleStatus" TextWrapping="Wrap"/>
     <TextBlock Text="Telepad origin (X Y Z)" Margin="0,8,0,0"/><TextBox x:Name="Origin" TextChanged="CalibrationChanged"/>
+    <Button Content="Use current GPS as pad origin" Click="SetOriginFromGps" Margin="0,4"/>
     <TextBlock Text="Observed jump (bearing elevation power X Y Z; extra lines optional)" TextWrapping="Wrap" Margin="0,8,0,0"/>
     <TextBox x:Name="Jumps" AcceptsReturn="True" Height="80" TextChanged="CalibrationChanged"/>
     <Button Content="Plan one calibration jump" Click="PlanJump" Margin="0,4"/>
     <TextBlock x:Name="PlanStatus" TextWrapping="Wrap"/>
+    <Button Content="Use current GPS as landing" Click="CaptureLanding" Margin="0,4"/>
     <Button Content="Calculate calibration" Click="Calibrate" Margin="0,4"/>
     <TextBlock x:Name="CalibrationStatus" TextWrapping="Wrap"/>
     <TextBlock Text="Destination (X Y Z)" Margin="0,8,0,0"/><TextBox x:Name="Destination"/>

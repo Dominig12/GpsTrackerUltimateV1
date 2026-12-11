@@ -23,6 +23,21 @@ public partial class MainWindow : Window
     private DatasetCacheView<GpsReading>? gps;
     private DatasetCacheView<TelescienceReading>? telesci;
     private Calibration? calibration;
+    private CalibrationPlan? jumpPlan;
+    private ActionTarget? planTarget;
+    private Point3? planOrigin;
+    private long planGpsRevision;
+    private long calibrationRevision;
+    private string? lastCalibrationMessage;
+    private bool updatingGpsChoices, refreshingTargets;
+    private static bool SameTarget(ActionTarget? a,ActionTarget? b)=>a is not null&&b is not null&&a.Identity==b.Identity&&a.Generation==b.Generation;
+    private ActionTarget? SelectedTarget= null;
+    private void InvalidateCalibration(string reason)
+    {
+        calibration=null; jumpPlan=null; planTarget=null; planOrigin=null;
+        if(CalibrationStatus is not null)CalibrationStatus.Text=reason;
+        if(PlanStatus is not null)PlanStatus.Text="";
+    }
     private Point3? selected;
     private sealed record Source<T>(DatasetRecord<T> Record,string Label) { public override string ToString()=>Label; }
     private sealed record ConsoleChoice(ActionTarget Target) { public override string ToString()=>Target.Identity.SourceId+" / "+Target.WindowKey; }
@@ -100,8 +115,8 @@ public partial class MainWindow : Window
             var text=new TextBlock{Text=label,Foreground=Brushes.White,Background=Brushes.Black,FontSize=22};
             Canvas.SetLeft(text,x+12);Canvas.SetTop(text,y-12);Markers.Children.Add(text);
         }
-        if(GpsSources?.SelectedItem is Source<GpsReading> source){
-            var value=source.Record.Value;
+        if(SelectedGps() is {} source){
+            var value=source.Value;
             if(value.Powered==true&&value.Position is {} own)Mark(new(own.X,own.Y,own.Z),value.Tag??"GPS",Brushes.Cyan);
             if(value.Powered==true)foreach(var signal in value.Signals??[])if(signal.Position is {} pos)Mark(new(pos.X,pos.Y,pos.Z),signal.Tag??"GPS",Brushes.Lime);
         }
@@ -109,14 +124,15 @@ public partial class MainWindow : Window
     }
     private async void Connect(object s,RoutedEventArgs e)
     {
-        if(busy)return;connection?.Cancel();http?.Dispose();client=null;gps=null;telesci=null;Targets.ItemsSource=null;GpsSources.ItemsSource=null;calibration=null;CalibrationStatus.Text="Recalibrate after reconnect.";
+        if(busy)return;connection?.Cancel();http?.Dispose();client=null;gps=null;telesci=null;Targets.ItemsSource=null;GpsSources.ItemsSource=null;InvalidateCalibration("Recalibrate after reconnect.");
         var token=(connection=new()).Token;
         try{
             http=new(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false}){BaseAddress=new Uri(Endpoint.Text),Timeout=Timeout.InfiniteTimeSpan};
             var current=client=new(http,ReadKey.Password,string.IsNullOrWhiteSpace(ActionKey.Password)?null:ActionKey.Password);
             ConnectionStatus.Text="Connecting...";
             _=WatchGps(current,token);_=WatchConsole(current,token);
-            await FindTargets(current,token);
+            _=RefreshLoop(current,token);
+            await Task.CompletedTask;
         }catch(Exception ex){if(!token.IsCancellationRequested)ConnectionStatus.Text=ex.Message;}
     }
     private async Task WatchGps(InterceptorClient current,CancellationToken ct)
@@ -125,55 +141,144 @@ public partial class MainWindow : Window
             if(ct.IsCancellationRequested)return;gps=view;
             var previous=(GpsSources.SelectedItem as Source<GpsReading>)?.Record.Identity;
             Source<GpsReading>[] records=view.IsSynchronized?view.Records.Select(r=>new Source<GpsReading>(r,$"{r.Value.Tag} / {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray():[];
-            GpsSources.ItemsSource=records;GpsSources.SelectedItem=records.FirstOrDefault(x=>x.Record.Identity==previous)??records.FirstOrDefault();
-            ConnectionStatus.Text=view.IsSynchronized?"GPS synchronized":"GPS disconnected / synchronizing";DrawMarkers();
-        }}catch(Exception ex){if(!ct.IsCancellationRequested){gps=null;GpsSources.ItemsSource=null;ConnectionStatus.Text=ex.Message;DrawMarkers();}}
+            var old=GpsSources.ItemsSource as Source<GpsReading>[];
+            if(old is null||!old.Select(x=>(x.Record.Identity,x.Record.Generation,x.Label)).SequenceEqual(records.Select(x=>(x.Record.Identity,x.Record.Generation,x.Label))))
+            {
+                updatingGpsChoices=true;
+                try{GpsSources.ItemsSource=records;GpsSources.SelectedItem=records.FirstOrDefault(x=>x.Record.Identity==previous)??records.FirstOrDefault();}
+                finally{updatingGpsChoices=false;}
+            }
+            UpdateGpsPresentation();
+            ConnectionStatus.Text=view.IsSynchronized?$"GPS synchronized • {records.Length} sources":"GPS disconnected / synchronizing";
+        }}catch(Exception ex){if(!ct.IsCancellationRequested){gps=null;GpsSources.ItemsSource=null;ConnectionStatus.Text=ex.Message;UpdateGpsPresentation();}}
     }
     private async Task WatchConsole(InterceptorClient current,CancellationToken ct)
     {
         try{await foreach(var view in current.WatchDatasetCacheAsync(DatasetKeys.Telescience,ct)){
             if(ct.IsCancellationRequested)return;telesci=view;
-            var data=CurrentReading();
-            ConsoleStatus.Text=data is null?"Console unavailable":$"Bearing {data.BearingDegrees}; elevation {data.ElevationDegrees}; Z {data.Sector}; "+string.Join(" ",data.Messages??[]);
-            if(!view.IsSynchronized || data is null || data.Messages?.Any(m=>m?.Contains("Calibration required.",StringComparison.OrdinalIgnoreCase)==true||m?.Contains("Calibration successful.",StringComparison.OrdinalIgnoreCase)==true)==true){calibration=null;CalibrationStatus.Text="Calibration invalidated by console state.";}
-        }}catch(Exception ex){if(!ct.IsCancellationRequested){telesci=null;ConsoleStatus.Text=ex.Message;}}
+            UpdateConsolePresentation();
+        }}catch(Exception ex){if(!ct.IsCancellationRequested){telesci=null;InvalidateCalibration("Console feed lost.");ConsoleStatus.Text=ex.Message;}}
     }
-    private TelescienceReading? CurrentReading()
+    private DatasetRecord<TelescienceReading>? CurrentRecord()
     {
         var target=(Targets.SelectedItem as ConsoleChoice)?.Target;
-        return target is not null&&telesci?.IsSynchronized==true?telesci.Records.FirstOrDefault(r=>r.Identity==target.Identity&&r.Generation==target.Generation)?.Value:null;
+        return target is not null&&telesci?.IsSynchronized==true?telesci.Records.FirstOrDefault(r=>r.Identity==target.Identity&&r.Generation==target.Generation):null;
+    }
+    private TelescienceReading? CurrentReading()=>CurrentRecord()?.Value;
+    private void UpdateConsolePresentation()
+    {
+        var record=CurrentRecord();
+        var data=record?.Value;
+        ConsoleStatus.Text=data is null?"Console unavailable":$"Bearing {data.BearingDegrees}; elevation {data.ElevationDegrees}; Z {data.Sector}; "+string.Join(" ",data.Messages??[]);
+        if(data?.TelepadLinked!=true){InvalidateCalibration("Console disconnected or unlinked.");lastCalibrationMessage=null;return;}
+        string message=string.Join(" ",data.Messages??[]);
+        bool requires=message.Contains("Calibration required.",StringComparison.OrdinalIgnoreCase);
+        bool recalibrated=message.Contains("Calibration successful.",StringComparison.OrdinalIgnoreCase);
+        // A persistent notification is not a new recalibration on each feed frame.
+        if(requires||(recalibrated&&message!=lastCalibrationMessage&&record!.Revision>calibrationRevision))
+            InvalidateCalibration("Console calibration changed.");
+        lastCalibrationMessage=message;
+    }
+    private async Task RefreshLoop(InterceptorClient c,CancellationToken ct)
+    {
+        if(!c.CanSubmitActions){ActionStatus.Text="Read-only: action key not configured.";return;}
+        try{
+            while(!ct.IsCancellationRequested){
+                if(!busy)try{await FindTargets(c,ct);}catch(Exception ex) when(!ct.IsCancellationRequested){
+                    ActionStatus.Text="Console discovery: "+ex.Message;
+                    InvalidateCalibration("Console discovery failed.");Targets.ItemsSource=null;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(2),ct);
+            }
+        }catch(OperationCanceledException) when(ct.IsCancellationRequested){}
     }
     private async Task FindTargets(InterceptorClient c,CancellationToken ct)
     {
-        if(!c.CanSubmitActions)return;
-        var previous=(Targets.SelectedItem as ConsoleChoice)?.Target;
-        var choices=(await c.Actions.GetTargetsAsync(ct)).Where(t=>t.InterfaceName=="Telesci").Select(t=>new ConsoleChoice(t)).ToArray();
-        if(ct.IsCancellationRequested)return;
-        Targets.ItemsSource=choices;Targets.SelectedItem=choices.FirstOrDefault(x=>x.Target.Identity==previous?.Identity&&x.Target.Generation==previous?.Generation)??(choices.Length==1?choices[0]:null);
+        if(!c.CanSubmitActions||refreshingTargets)return;
+        refreshingTargets=true;
+        try{
+            var choices=(await c.Actions.GetTargetsAsync(ct)).Where(t=>t.InterfaceName=="Telesci").Select(t=>new ConsoleChoice(t)).ToArray();
+            if(ct.IsCancellationRequested||busy)return;
+            var previous=(Targets.SelectedItem as ConsoleChoice)?.Target;
+            var old=Targets.ItemsSource as ConsoleChoice[];
+            if(old is not null&&old.Length==choices.Length&&old.Zip(choices).All(x=>SameTarget(x.First.Target,x.Second.Target)&&x.First.Target.Actions.SequenceEqual(x.Second.Target.Actions)))return;
+            Targets.ItemsSource=choices;
+            Targets.SelectedItem=choices.FirstOrDefault(x=>SameTarget(x.Target,previous))??(choices.Length==1?choices[0]:null);
+            UpdateConsolePresentation();
+        }finally{refreshingTargets=false;}
     }
     private async void RefreshTargets(object s,RoutedEventArgs e){if(busy||client is null||connection is null)return;try{await FindTargets(client,connection.Token);}catch(Exception ex){ActionStatus.Text=ex.Message;}}
+    private DatasetRecord<GpsReading>? SelectedGps()
+    {
+        var id=(GpsSources?.SelectedItem as Source<GpsReading>)?.Record.Identity;
+        return id is not null&&gps?.IsSynchronized==true?gps.Records.FirstOrDefault(x=>x.Identity==id):null;
+    }
     private void GpsChanged(object s,SelectionChangedEventArgs e)
     {
-        var source=(GpsSources.SelectedItem as Source<GpsReading>)?.Record.Value;
-        Signals.ItemsSource=source?.Powered==true?(source.Signals??[]).Where(x=>x.Position is not null).Select(x=>new SignalChoice(x.Tag??"GPS",new(x.Position!.X,x.Position.Y,x.Position.Z))).ToArray():[];
+        if(!updatingGpsChoices)UpdateGpsPresentation();
+    }
+    private void UpdateGpsPresentation()
+    {
+        var source=SelectedGps()?.Value;
+        var items=source?.Powered==true?(source.Signals??[]).Where(x=>x.Position is not null).Select(x=>new SignalChoice(x.Tag??"GPS",new(x.Position!.X,x.Position.Y,x.Position.Z))).ToArray():[];
+        var old=Signals.SelectedItem as SignalChoice;
+        if(Signals.ItemsSource is not SignalChoice[] previous||!previous.SequenceEqual(items))
+        {
+            // Do not move the selected teleport target as a side effect of live updates.
+            updatingGpsChoices=true;
+            try{Signals.ItemsSource=items;Signals.SelectedItem=items.FirstOrDefault(x=>x==old);}
+            finally{updatingGpsChoices=false;}
+        }
+        GpsPosition.Text=source?.Powered==true&&source.Position is {} own?$"GPS {source.Tag}: {own.X}, {own.Y}, {own.Z} — {source.Area}":"No current GPS position";
         DrawMarkers();
     }
-    private void SignalSelected(object s,SelectionChangedEventArgs e){if(Signals.SelectedItem is SignalChoice signal)Select(signal.Position);}
-    private void TargetChanged(object s,SelectionChangedEventArgs e){calibration=null;if(CalibrationStatus is not null)CalibrationStatus.Text="Calibrate selected console.";}
-    private void CalibrationChanged(object s,TextChangedEventArgs e){calibration=null;if(CalibrationStatus is not null)CalibrationStatus.Text="Calibration needs calculation.";}
+    private void SignalSelected(object s,SelectionChangedEventArgs e){if(!updatingGpsChoices&&Signals.SelectedItem is SignalChoice signal)Select(signal.Position);}
+    private void TargetChanged(object s,SelectionChangedEventArgs e)
+    {
+        var target=(Targets.SelectedItem as ConsoleChoice)?.Target;
+        if(!SameTarget(SelectedTarget,target)){InvalidateCalibration("Calibrate selected console.");lastCalibrationMessage=null;}
+        SelectedTarget=target;
+        if(ConsoleStatus is not null)UpdateConsolePresentation();
+    }
+    private void CalibrationChanged(object s,TextChangedEventArgs e)
+    {
+        calibration=null;
+        if(s==Origin){jumpPlan=null;planTarget=null;planOrigin=null;if(PlanStatus is not null)PlanStatus.Text="";}
+        if(CalibrationStatus is not null)CalibrationStatus.Text="Calibration needs calculation.";
+    }
+    private void SetOriginFromGps(object s,RoutedEventArgs e)
+    {
+        if(SelectedGps()?.Value is {Powered:true,Position:{} pos})Origin.Text=$"{pos.X} {pos.Y} {pos.Z}";
+        else CalibrationStatus.Text="No powered GPS position.";
+    }
+    private void CaptureLanding(object s,RoutedEventArgs e)
+    {
+        var source=SelectedGps();
+        if(jumpPlan is not {} plan||!SameTarget(planTarget,(Targets.SelectedItem as ConsoleChoice)?.Target)||planOrigin is null)
+        {CalibrationStatus.Text="Plan a manual jump first.";return;}
+        if(source?.Value is not {Powered:true,Position:{} pos}||source.Revision<=planGpsRevision)
+        {CalibrationStatus.Text="Wait for a new powered GPS reading after the manual jump.";return;}
+        if(pos.Z!=plan.Aim.Sector||pos.X<plan.MinX||pos.X>plan.MaxX||pos.Y<plan.MinY||pos.Y>plan.MaxY)
+        {CalibrationStatus.Text="GPS landing outside the predicted calibration area.";return;}
+        var aim=plan.Aim;
+        Jumps.Text=$"{aim.Bearing} {aim.Elevation} {aim.Power} {pos.X} {pos.Y} {pos.Z}";
+        Calibrate(s,e);
+    }
     private async void PlanJump(object s,RoutedEventArgs e)
     {
         try{
             var current=map??throw new InvalidOperationException("Load the origin sector map.");
             var origin=Parse(Origin.Text);
             if(origin.Z!=Level)throw new InvalidOperationException("Load the origin sector.");
+            var chosen=(Targets.SelectedItem as ConsoleChoice)?.Target;
             var reading=CurrentReading();
             if(reading?.TelepadLinked!=true)throw new InvalidOperationException("Select a synchronized linked console first.");
             var powers=(reading.PowerOptions??[]).Where(p=>p.State is 1 or 2).Select(p=>p.Power).ToArray();
             PlanStatus.Text="Calculating an informative manual jump...";
             var plan=await Task.Run(()=>TelepadMath.PlanCalibration(origin,current.Width,current.Height,powers));
-            if(map!=current||Parse(Origin.Text)!=origin||Level!=origin.Z)throw new InvalidOperationException("Origin or map changed; plan again.");
+            if(map!=current||Parse(Origin.Text)!=origin||Level!=origin.Z||!SameTarget(chosen,(Targets.SelectedItem as ConsoleChoice)?.Target))throw new InvalidOperationException("Origin or map changed; plan again.");
             if(plan is null){PlanStatus.Text="No guaranteed one-jump setting found. Try a larger safe area or more available power.";return;}
+            jumpPlan=plan;planTarget=chosen;planOrigin=origin;planGpsRevision=gps?.Revision??0;
             var aim=plan.Aim;
             PlanStatus.Text=$"Manual jump: bearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}, Z {aim.Sector}. Possible landing X {plan.MinX}–{plan.MaxX}, Y {plan.MinY}–{plan.MaxY}. Verify the whole area is safe before jumping. Enter actual landing below.";
         }catch(Exception ex){PlanStatus.Text=ex.Message;}
@@ -191,7 +296,7 @@ public partial class MainWindow : Window
             }).ToArray();
             if(map is null||jumps.Any(j=>j.Landing.Z!=Level||j.Landing.X<=1||j.Landing.X>=map.Width||j.Landing.Y<=1||j.Landing.Y>=map.Height))throw new InvalidOperationException("Load the landing sector map; edge/clamped jumps cannot calibrate reliably.");
             var candidates=TelepadMath.Fit(origin,jumps);
-            if(candidates.Length==1){calibration=candidates[0];CalibrationStatus.Text=$"Bearing offset {calibration.Value.BearingOffset}; power offset {calibration.Value.PowerOffset}";}
+            if(candidates.Length==1){calibration=candidates[0];calibrationRevision=CurrentRecord()?.Revision??0;CalibrationStatus.Text=$"Bearing offset {calibration.Value.BearingOffset}; power offset {calibration.Value.PowerOffset}";}
             else CalibrationStatus.Text=candidates.Length==0?"Inconsistent jump: verify origin, controls and observed landing.":$"{candidates.Length} offsets remain possible due to tile rounding. Plan an informative jump or add an independent observation.";
         }catch(Exception ex){CalibrationStatus.Text=ex.Message;}
     }
@@ -221,7 +326,7 @@ public partial class MainWindow : Window
             if(MessageBox.Show(this,$"{(send?"Send to":"Receive from")} {destination}?\\nBearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}.","Confirm teleport",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
             void Verify(){
                 ct.ThrowIfCancellationRequested();
-                if((Targets.SelectedItem as ConsoleChoice)?.Target!=target||Origin.Text!=origin||Destination.Text!=destination||calibration!=offset||CurrentReading()?.TelepadLinked!=true)
+                if(!SameTarget((Targets.SelectedItem as ConsoleChoice)?.Target,target)||Origin.Text!=origin||Destination.Text!=destination||calibration!=offset||CurrentReading()?.TelepadLinked!=true)
                     throw new InvalidOperationException("Target/calibration changed; aborted.");
             }
             async Task Step(Func<Task<ActionReceipt>> call,Func<TelescienceReading,bool> confirmed){
@@ -237,8 +342,28 @@ public partial class MainWindow : Window
             await Step(()=>c.SetSectorAsync(target,aim.Sector,ct),r=>r.Sector==aim.Sector);
             Verify();var final=CurrentReading()!;
             if(final.BearingDegrees!=aim.Bearing||final.ElevationDegrees!=aim.Elevation||final.Sector!=aim.Sector||final.PowerOptions?.Any(p=>p.Power==aim.Power&&p.State==2)!=true)throw new InvalidOperationException("Console settings changed.");
+            var before=CurrentRecord()!;
             var receipt=await c.Actions.WaitAsync(await (send?c.SendAsync(target,ct):c.ReceiveAsync(target,ct)),ct);
-            ActionStatus.Text=$"{receipt.State}: {receipt.Detail}. Check console for actual teleport result. No automatic retry.";
+            if(receipt.State!="dispatched"){ActionStatus.Text=$"{receipt.State}: {receipt.Detail}. Verify console before retrying.";return;}
+            ActionStatus.Text="Dispatched — waiting for new console result.";
+            using var outcomeDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+            outcomeDeadline.CancelAfter(TimeSpan.FromSeconds(30));
+            try{
+                while(true){
+                    var record=CurrentRecord();
+                    if(record is null||!SameTarget(target,(Targets.SelectedItem as ConsoleChoice)?.Target))break;
+                    if(record.Revision>before.Revision){
+                        var message=string.Join(" ",record.Value.Messages??[]);
+                        var oldMessage=string.Join(" ",before.Value.Messages??[]);
+                        var changed=message!=oldMessage||!(record.Value.LastTeleportation??[]).SequenceEqual(before.Value.LastTeleportation??[]);
+                        if(changed&&(message.Contains("Teleport successful.",StringComparison.OrdinalIgnoreCase)||message.Contains("ERROR",StringComparison.OrdinalIgnoreCase)||message.Contains("Calibration required.",StringComparison.OrdinalIgnoreCase)||message.Contains("recharging",StringComparison.OrdinalIgnoreCase)||message.Contains("in use",StringComparison.OrdinalIgnoreCase))){
+                            ActionStatus.Text="Console: "+message+" (verify actual landing with GPS).";return;
+                        }
+                    }
+                    await Task.Delay(200,outcomeDeadline.Token);
+                }
+            }catch(OperationCanceledException) when(!ct.IsCancellationRequested){}
+            ActionStatus.Text="Dispatched; outcome unconfirmed. Verify game state; no automatic retry.";
         }catch(Exception ex){ActionStatus.Text=ex.Message+" — verify console before retrying.";}finally{busy=false;SendButton.IsEnabled=ReceiveButton.IsEnabled=true;}
     }
 }
