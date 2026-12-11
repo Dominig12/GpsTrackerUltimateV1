@@ -13,3 +13,5 @@ Map rendering uses the existing IKVM DME/DMM parser, serialized background regio
 Build: dotnet build GpsTrackerUltimateV1.sln -c Release. Windows CI verifies build after NuGet publication. Live BYOND action and visual validation remain required.
 
 Live integration: console discovery refreshes every two seconds; GPS and console datasets reconnect via the SDK. Stand on the physical pad and explicitly use current GPS as origin, plan a jump, perform it manually, and use current GPS as landing after the GPS update. Check that the selected GPS is the one you carried. Console dispatch and observed server messages are reported separately; never automatically retry teleports. Identical repeated console messages may leave the outcome unconfirmed.
+
+CI includes a contract test against the published SDK using simulated HTTP/SSE responses: GPS baseline/update/disconnect, console feed, ordered setting confirmation, send/receive, stale state rejection, no retry after rejection. It does not replace a live BYOND test. The command workflow is shared with the WPF app.

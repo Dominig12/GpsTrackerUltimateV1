@@ -6,6 +6,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using Microsoft.Win32;
+using Interceptor.Core;
 using Interceptor.Core.Actions;
 using Interceptor.Core.Datasets;
 using Interceptor.Sdk;
@@ -27,14 +28,16 @@ public partial class MainWindow : Window
     private ActionTarget? planTarget;
     private Point3? planOrigin;
     private long planGpsRevision;
+    private StreamIdentity? planGpsIdentity;
+    private long planGpsGeneration;
     private long calibrationRevision;
     private string? lastCalibrationMessage;
-    private bool updatingGpsChoices, refreshingTargets;
+    private bool updatingGpsChoices, refreshingTargets, updatingTargets;
     private static bool SameTarget(ActionTarget? a,ActionTarget? b)=>a is not null&&b is not null&&a.Identity==b.Identity&&a.Generation==b.Generation;
     private ActionTarget? SelectedTarget= null;
     private void InvalidateCalibration(string reason)
     {
-        calibration=null; jumpPlan=null; planTarget=null; planOrigin=null;
+        calibration=null; jumpPlan=null; planTarget=null; planOrigin=null;planGpsIdentity=null;
         if(CalibrationStatus is not null)CalibrationStatus.Text=reason;
         if(PlanStatus is not null)PlanStatus.Text="";
     }
@@ -139,6 +142,7 @@ public partial class MainWindow : Window
     {
         try{await foreach(var view in current.WatchDatasetCacheAsync(DatasetKeys.Gps,ct)){
             if(ct.IsCancellationRequested)return;gps=view;
+            if(!view.IsSynchronized){jumpPlan=null;planGpsIdentity=null;if(PlanStatus is not null)PlanStatus.Text="GPS disconnected; plan again or enter observed landing manually.";}
             var previous=(GpsSources.SelectedItem as Source<GpsReading>)?.Record.Identity;
             Source<GpsReading>[] records=view.IsSynchronized?view.Records.Select(r=>new Source<GpsReading>(r,$"{r.Value.Tag} / {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray():[];
             var old=GpsSources.ItemsSource as Source<GpsReading>[];
@@ -202,9 +206,10 @@ public partial class MainWindow : Window
             var previous=(Targets.SelectedItem as ConsoleChoice)?.Target;
             var old=Targets.ItemsSource as ConsoleChoice[];
             if(old is not null&&old.Length==choices.Length&&old.Zip(choices).All(x=>SameTarget(x.First.Target,x.Second.Target)&&x.First.Target.Actions.SequenceEqual(x.Second.Target.Actions)))return;
-            Targets.ItemsSource=choices;
-            Targets.SelectedItem=choices.FirstOrDefault(x=>SameTarget(x.Target,previous))??(choices.Length==1?choices[0]:null);
-            UpdateConsolePresentation();
+            updatingTargets=true;
+            try{Targets.ItemsSource=choices;Targets.SelectedItem=choices.FirstOrDefault(x=>SameTarget(x.Target,previous))??(choices.Length==1?choices[0]:null);}
+            finally{updatingTargets=false;}
+            ApplyTargetSelection();
         }finally{refreshingTargets=false;}
     }
     private async void RefreshTargets(object s,RoutedEventArgs e){if(busy||client is null||connection is null)return;try{await FindTargets(client,connection.Token);}catch(Exception ex){ActionStatus.Text=ex.Message;}}
@@ -233,7 +238,8 @@ public partial class MainWindow : Window
         DrawMarkers();
     }
     private void SignalSelected(object s,SelectionChangedEventArgs e){if(!updatingGpsChoices&&Signals.SelectedItem is SignalChoice signal)Select(signal.Position);}
-    private void TargetChanged(object s,SelectionChangedEventArgs e)
+    private void TargetChanged(object s,SelectionChangedEventArgs e){if(!updatingTargets)ApplyTargetSelection();}
+    private void ApplyTargetSelection()
     {
         var target=(Targets.SelectedItem as ConsoleChoice)?.Target;
         if(!SameTarget(SelectedTarget,target)){InvalidateCalibration("Calibrate selected console.");lastCalibrationMessage=null;}
@@ -256,8 +262,12 @@ public partial class MainWindow : Window
         var source=SelectedGps();
         if(jumpPlan is not {} plan||!SameTarget(planTarget,(Targets.SelectedItem as ConsoleChoice)?.Target)||planOrigin is null)
         {CalibrationStatus.Text="Plan a manual jump first.";return;}
-        if(source?.Value is not {Powered:true,Position:{} pos}||source.Revision<=planGpsRevision)
+        if(source?.Value is not {Powered:true,Position:{} pos}||source.Revision<=planGpsRevision||source.Identity!=planGpsIdentity||source.Generation!=planGpsGeneration)
         {CalibrationStatus.Text="Wait for a new powered GPS reading after the manual jump.";return;}
+        var data=CurrentReading();
+        if(data?.BearingDegrees!=plan.Aim.Bearing||data.ElevationDegrees!=plan.Aim.Elevation||data.Sector!=plan.Aim.Sector||
+            data.PowerOptions?.Any(p=>p.Power==plan.Aim.Power&&p.State==2)!=true)
+        {CalibrationStatus.Text="Console settings differ from the planned jump; use actual observed settings manually.";return;}
         if(pos.Z!=plan.Aim.Sector||pos.X<plan.MinX||pos.X>plan.MaxX||pos.Y<plan.MinY||pos.Y>plan.MaxY)
         {CalibrationStatus.Text="GPS landing outside the predicted calibration area.";return;}
         var aim=plan.Aim;
@@ -271,6 +281,7 @@ public partial class MainWindow : Window
             var origin=Parse(Origin.Text);
             if(origin.Z!=Level)throw new InvalidOperationException("Load the origin sector.");
             var chosen=(Targets.SelectedItem as ConsoleChoice)?.Target;
+            var gpsAtStart=SelectedGps();
             var reading=CurrentReading();
             if(reading?.TelepadLinked!=true)throw new InvalidOperationException("Select a synchronized linked console first.");
             var powers=(reading.PowerOptions??[]).Where(p=>p.State is 1 or 2).Select(p=>p.Power).ToArray();
@@ -278,7 +289,7 @@ public partial class MainWindow : Window
             var plan=await Task.Run(()=>TelepadMath.PlanCalibration(origin,current.Width,current.Height,powers));
             if(map!=current||Parse(Origin.Text)!=origin||Level!=origin.Z||!SameTarget(chosen,(Targets.SelectedItem as ConsoleChoice)?.Target))throw new InvalidOperationException("Origin or map changed; plan again.");
             if(plan is null){PlanStatus.Text="No guaranteed one-jump setting found. Try a larger safe area or more available power.";return;}
-            jumpPlan=plan;planTarget=chosen;planOrigin=origin;planGpsRevision=gps?.Revision??0;
+            jumpPlan=plan;planTarget=chosen;planOrigin=origin;planGpsRevision=gpsAtStart?.Revision??0;planGpsIdentity=gpsAtStart?.Identity;planGpsGeneration=gpsAtStart?.Generation??0;
             var aim=plan.Aim;
             PlanStatus.Text=$"Manual jump: bearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}, Z {aim.Sector}. Possible landing X {plan.MinX}–{plan.MaxX}, Y {plan.MinY}–{plan.MaxY}. Verify the whole area is safe before jumping. Enter actual landing below.";
         }catch(Exception ex){PlanStatus.Text=ex.Message;}
@@ -329,21 +340,11 @@ public partial class MainWindow : Window
                 if(!SameTarget((Targets.SelectedItem as ConsoleChoice)?.Target,target)||Origin.Text!=origin||Destination.Text!=destination||calibration!=offset||CurrentReading()?.TelepadLinked!=true)
                     throw new InvalidOperationException("Target/calibration changed; aborted.");
             }
-            async Task Step(Func<Task<ActionReceipt>> call,Func<TelescienceReading,bool> confirmed){
-                Verify();if(CurrentReading() is {} existing&&confirmed(existing))return;
-                var receipt=await c.Actions.WaitAsync(await call(),ct);
-                if(receipt.State!="dispatched")throw new InvalidOperationException($"{receipt.State}: {receipt.Detail}");
-                using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(TimeSpan.FromSeconds(10));
-                while(true){Verify();if(CurrentReading() is {} data&&confirmed(data))return;await Task.Delay(150,deadline.Token);}
-            }
-            await Step(()=>c.SetBearingAsync(target,aim.Bearing,ct),r=>r.BearingDegrees==aim.Bearing);
-            await Step(()=>c.SetElevationAsync(target,aim.Elevation,ct),r=>r.ElevationDegrees==aim.Elevation);
-            await Step(()=>c.SetPowerAsync(target,aim.Power,ct),r=>r.PowerOptions?.Any(p=>p.Power==aim.Power&&p.State==2)==true);
-            await Step(()=>c.SetSectorAsync(target,aim.Sector,ct),r=>r.Sector==aim.Sector);
-            Verify();var final=CurrentReading()!;
-            if(final.BearingDegrees!=aim.Bearing||final.ElevationDegrees!=aim.Elevation||final.Sector!=aim.Sector||final.PowerOptions?.Any(p=>p.Power==aim.Power&&p.State==2)!=true)throw new InvalidOperationException("Console settings changed.");
+            var workflow=new TeleportWorkflow(c, target, ()=>CurrentReading(), Verify);
+            await workflow.ConfigureAsync(aim,ct);
+            Verify();
             var before=CurrentRecord()!;
-            var receipt=await c.Actions.WaitAsync(await (send?c.SendAsync(target,ct):c.ReceiveAsync(target,ct)),ct);
+            var receipt=await workflow.DispatchAsync(aim,send,ct);
             if(receipt.State!="dispatched"){ActionStatus.Text=$"{receipt.State}: {receipt.Detail}. Verify console before retrying.";return;}
             ActionStatus.Text="Dispatched — waiting for new console result.";
             using var outcomeDeadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
