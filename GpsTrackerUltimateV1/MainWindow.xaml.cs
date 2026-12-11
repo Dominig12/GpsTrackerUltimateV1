@@ -1,178 +1,244 @@
-﻿using System.IO;
-using System.Text;
+using System.IO;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Navigation;
 using System.Windows.Shapes;
-using System.Drawing;
-using io.github.spair.byond.dme;
-using io.github.spair.byond.dme.parser;
-using io.github.spair.byond.dmm;
-using io.github.spair.byond.dmm.drawer;
-using io.github.spair.dmm.io;
-using io.github.spair.dmm.io.reader;
-using java.awt.image;
-using java.io;
-using javax.imageio;
-using File = System.IO.File;
-using List = java.util.List;
+using Microsoft.Win32;
+using Interceptor.Core.Actions;
+using Interceptor.Core.Datasets;
+using Interceptor.Sdk;
 
 namespace GpsTrackerUltimateV1;
-
-/// <summary>
-/// Interaction logic for MainWindow.xaml
-/// </summary>
 public partial class MainWindow : Window
 {
-    
-    private const int CoordMax = 255;   // размер карты
-    private const int TileSize = 32;    // размер тайла
-    private const int BatchSize = 10;   // размер батча (10x10 тайлов)
-
-    private int totalBatches;
-    private int completedBatches;
-
-    public MainWindow()
+    private MapRenderer? map;
+    private CancellationTokenSource? mapLoad, connection;
+    private readonly Dictionary<(int,int),Image> chunks=new();
+    private bool rendering, renderAgain, busy;
+    private Point? pan;
+    private HttpClient? http;
+    private InterceptorClient? client;
+    private DatasetCacheView<GpsReading>? gps;
+    private DatasetCacheView<TelescienceReading>? telesci;
+    private Calibration? calibration;
+    private Point3? selected;
+    private sealed record Source<T>(DatasetRecord<T> Record,string Label) { public override string ToString()=>Label; }
+    private sealed record ConsoleChoice(ActionTarget Target) { public override string ToString()=>Target.Identity.SourceId+" / "+Target.WindowKey; }
+    private sealed record SignalChoice(string Tag,Point3 Position) { public override string ToString()=>$"{Tag}  {Position.X}, {Position.Y}, {Position.Z}"; }
+    public MainWindow(){InitializeComponent();Closed+=(_,_)=>{mapLoad?.Cancel();connection?.Cancel();http?.Dispose();};}
+    private static Point3 Parse(string value)
     {
-        InitializeComponent();
-
-        Dme dme = DmeParser.parse(
-            dmeFile : new java.io.File(
-                pathname :
-                "C:\\Users\\DaniilAliskandarov\\Documents\\GitHub\\MOLOT-BlueMoon-Station\\tgstation.dme" ) );
-        
-        DmmData data = DmmReader.readMap(
-            mapFile : new java.io.File(
-                pathname :
-                "C:\\Users\\DaniilAliskandarov\\Documents\\GitHub\\MOLOT-BlueMoon-Station\\_maps\\map_files\\BoxStation\\BoxStation.dmm" ) );
-        Dmm dmm = new Dmm(dmmData : data as DmmData, dme : dme as Dme);
-        
-        Tile? tile = dmm.getTile(
-            100,
-            100 );
-        
-        List? tileItems = tile.getTileItems();
-        
-        BufferedImage? bufImage = DmmDrawer.drawMap( dmm, MapRegion.of(1, 1, dmm.getMaxX(), dmm.getMaxY()), FilterMode.IGNORE, "/area");
-        
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        ImageIO.write(bufImage, "png", baos);
-        byte[] imageBytes = baos.toByteArray();
-        
-        BitmapImage bitmapImage = new BitmapImage();
-        bitmapImage.BeginInit();
-        bitmapImage.StreamSource = new MemoryStream(buffer : imageBytes);
-        bitmapImage.CacheOption = BitmapCacheOption.OnLoad;
-        bitmapImage.EndInit();
-        bitmapImage.Freeze();
-        
-        MyImage.Source = bitmapImage;
-
-        // _ = Task.Run(() =>
-        // {
-        //    RunRenderer();
-        // });
-        
+        var v=value.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
+        if(v.Length!=3||v.Any(x=>x<1))throw new FormatException("Expected positive X Y Z.");
+        return new(v[0],v[1],v[2]);
     }
-    
-    private async void RunRenderer()
+    private int Level=>int.TryParse(MapZ?.Text,out int z)?z:-1;
+    private async void LoadMap(object sender,RoutedEventArgs e)
     {
-        Dme dme = DmeParser.parse(
-            dmeFile : new java.io.File(
-                pathname :
-                "C:\\Users\\DaniilAliskandarov\\Documents\\GitHub\\MOLOT-BlueMoon-Station\\tgstation.dme" ) );
-        
-        DmmData data = DmmReader.readMap(
-            mapFile : new java.io.File(
-                pathname :
-                "C:\\Users\\DaniilAliskandarov\\Documents\\GitHub\\MOLOT-BlueMoon-Station\\_maps\\map_files\\BoxStation\\BoxStation.dmm" ) );
-        Dmm dmm = new Dmm(dmmData : data as DmmData, dme : dme as Dme);
-        
-        var tasks = new List<Task<(Int32Rect rect, BitmapSource bmp)>>();
-
-        totalBatches = (int)Math.Ceiling((double)CoordMax / BatchSize)
-                     * (int)Math.Ceiling((double)CoordMax / BatchSize);
-
-        for (int x = 1; x <= CoordMax; x += BatchSize)
-        {
-            for (int y = 1; y <= CoordMax; y += BatchSize)
-            {
-                int x1 = x;
-                int y1 = y;
-                int x2 = Math.Min(CoordMax, x + BatchSize - 1);
-                int y2 = Math.Min(CoordMax, y + BatchSize - 1);
-
-                tasks.Add(Task.Run(() =>
-                {
-                    BitmapSource bmp = RenderRegionToBitmap(dmm: dmm, x1, y1, x2, y2);
-
-                    int width = bmp.PixelWidth;
-                    int height = bmp.PixelHeight;
-                    var rect = new Int32Rect((x1 - 1) * TileSize, (y1 - 1) * TileSize, width, height);
-
-                    int done = Interlocked.Increment(ref completedBatches);
-                    UpdateProgress(done, totalBatches);
-
-                    return (rect, bmp);
-                }));
+        var dme=new OpenFileDialog{Filter="BYOND project|*.dme"};if(dme.ShowDialog()!=true)return;
+        var dmm=new OpenFileDialog{Filter="BYOND map|*.dmm",InitialDirectory=System.IO.Path.GetDirectoryName(dme.FileName)};if(dmm.ShowDialog()!=true)return;
+        mapLoad?.Cancel();var token=(mapLoad=new()).Token;
+        map=null;chunks.Clear();Tiles.Children.Clear();Markers.Children.Clear();MapStatus.Text="Loading source assets...";
+        try {
+            var result=await Task.Run(()=>MapRenderer.Open(dme.FileName,dmm.FileName),token);
+            if(token.IsCancellationRequested)return;
+            map=result;Surface.Width=result.Width*MapRenderer.Tile;Surface.Height=result.Height*MapRenderer.Tile;
+            MapStatus.Text=$"{result.Width} × {result.Height}";DrawMarkers();await RenderVisible();
+        }catch(Exception ex){if(!token.IsCancellationRequested)MapStatus.Text=ex.Message;}
+    }
+    private async Task RenderVisible()
+    {
+        if(rendering){renderAgain=true;return;}rendering=true;
+        try {
+            do {
+                renderAgain=false;var current=map;if(current is null)return;
+                double size=MapRenderer.Chunk*MapRenderer.Tile,scale=Scale.ScaleX;
+                var x0=Math.Max(0,(int)(Viewport.HorizontalOffset/scale/size)-1);
+                var y0=Math.Max(0,(int)(Viewport.VerticalOffset/scale/size)-1);
+                var x1=Math.Min((current.Width-1)/MapRenderer.Chunk,(int)((Viewport.HorizontalOffset+Viewport.ViewportWidth)/scale/size)+1);
+                var y1=Math.Min((current.Height-1)/MapRenderer.Chunk,(int)((Viewport.VerticalOffset+Viewport.ViewportHeight)/scale/size)+1);
+                foreach(var key in chunks.Keys.Where(k=>k.Item1<x0||k.Item1>x1||k.Item2<y0||k.Item2>y1).ToArray())
+                {Tiles.Children.Remove(chunks[key]);chunks.Remove(key);}
+                for(int y=y0;y<=y1&&!renderAgain;y++)for(int x=x0;x<=x1&&!renderAgain;x++){
+                    if(chunks.ContainsKey((x,y)))continue;
+                    var bitmap=await Task.Run(()=>current.Render(x,y));
+                    if(map!=current){renderAgain=true;break;}
+                    var image=new Image{Source=bitmap,Width=bitmap.PixelWidth,Height=bitmap.PixelHeight,Stretch=Stretch.Fill};
+                    RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.NearestNeighbor);
+                    Canvas.SetLeft(image,x*size);Canvas.SetTop(image,y*size);Tiles.Children.Add(image);chunks[(x,y)]=image;
+                }
+            }while(renderAgain);
+        }catch(Exception ex){MapStatus.Text=ex.Message;}finally{rendering=false;}
+    }
+    private async void ViewportChanged(object sender,ScrollChangedEventArgs e)=>await RenderVisible();
+    private void Zoom(double factor){Scale.ScaleX=Scale.ScaleY=Math.Clamp(Scale.ScaleX*factor,0.125,4);_=RenderVisible();}
+    private void ZoomIn(object s,RoutedEventArgs e)=>Zoom(1.25);
+    private void ZoomOut(object s,RoutedEventArgs e)=>Zoom(0.8);
+    private void MapWheel(object s,MouseWheelEventArgs e){Zoom(e.Delta>0?1.25:0.8);e.Handled=true;}
+    private void StartPan(object s,MouseButtonEventArgs e){pan=e.GetPosition(Viewport);Surface.CaptureMouse();e.Handled=true;}
+    private void EndPan(object s,MouseButtonEventArgs e){pan=null;Surface.ReleaseMouseCapture();}
+    private void Pan(object s,MouseEventArgs e){if(pan is not Point old||e.RightButton!=MouseButtonState.Pressed)return;var p=e.GetPosition(Viewport);Viewport.ScrollToHorizontalOffset(Viewport.HorizontalOffset+old.X-p.X);Viewport.ScrollToVerticalOffset(Viewport.VerticalOffset+old.Y-p.Y);pan=p;}
+    private void PickPoint(object s,MouseButtonEventArgs e)
+    {
+        if(map is null||Level<1)return;var p=e.GetPosition(Surface);
+        int x=(int)Math.Floor(p.X/32)+1,y=map.Height-(int)Math.Floor(p.Y/32);
+        if(x<1||x>map.Width||y<1||y>map.Height)return;
+        Select(new(x,y,Level));
+    }
+    private void Select(Point3 p){selected=p;Destination.Text=$"{p.X} {p.Y} {p.Z}";DrawMarkers();}
+    private void MapZChanged(object s,TextChangedEventArgs e){if(Markers is not null)DrawMarkers();}
+    private void DrawMarkers()
+    {
+        if(Markers is null)return;Markers.Children.Clear();if(map is null)return;
+        void Mark(Point3 p,string label,Brush color){
+            if(p.Z!=Level||p.X<1||p.X>map.Width||p.Y<1||p.Y>map.Height)return;
+            var dot=new Ellipse{Width=22,Height=22,Fill=color,Stroke=Brushes.Black,StrokeThickness=2};
+            double x=(p.X-0.5)*32,y=(map.Height-p.Y+0.5)*32;
+            Canvas.SetLeft(dot,x-11);Canvas.SetTop(dot,y-11);Markers.Children.Add(dot);
+            var text=new TextBlock{Text=label,Foreground=Brushes.White,Background=Brushes.Black,FontSize=22};
+            Canvas.SetLeft(text,x+12);Canvas.SetTop(text,y-12);Markers.Children.Add(text);
+        }
+        if(GpsSources?.SelectedItem is Source<GpsReading> source){
+            var value=source.Record.Value;
+            if(value.Powered==true&&value.Position is {} own)Mark(new(own.X,own.Y,own.Z),value.Tag??"GPS",Brushes.Cyan);
+            if(value.Powered==true)foreach(var signal in value.Signals??[])if(signal.Position is {} pos)Mark(new(pos.X,pos.Y,pos.Z),signal.Tag??"GPS",Brushes.Lime);
+        }
+        if(selected is {} point)Mark(point,"Target",Brushes.Orange);
+    }
+    private async void Connect(object s,RoutedEventArgs e)
+    {
+        if(busy)return;connection?.Cancel();http?.Dispose();client=null;gps=null;telesci=null;Targets.ItemsSource=null;GpsSources.ItemsSource=null;calibration=null;CalibrationStatus.Text="Recalibrate after reconnect.";
+        var token=(connection=new()).Token;
+        try{
+            http=new(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false}){BaseAddress=new Uri(Endpoint.Text),Timeout=Timeout.InfiniteTimeSpan};
+            var current=client=new(http,ReadKey.Password,string.IsNullOrWhiteSpace(ActionKey.Password)?null:ActionKey.Password);
+            ConnectionStatus.Text="Connecting...";
+            _=WatchGps(current,token);_=WatchConsole(current,token);
+            await FindTargets(current,token);
+        }catch(Exception ex){if(!token.IsCancellationRequested)ConnectionStatus.Text=ex.Message;}
+    }
+    private async Task WatchGps(InterceptorClient current,CancellationToken ct)
+    {
+        try{await foreach(var view in current.WatchDatasetCacheAsync(DatasetKeys.Gps,ct)){
+            if(ct.IsCancellationRequested)return;gps=view;
+            var previous=(GpsSources.SelectedItem as Source<GpsReading>)?.Record.Identity;
+            Source<GpsReading>[] records=view.IsSynchronized?view.Records.Select(r=>new Source<GpsReading>(r,$"{r.Value.Tag} / {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray():[];
+            GpsSources.ItemsSource=records;GpsSources.SelectedItem=records.FirstOrDefault(x=>x.Record.Identity==previous)??records.FirstOrDefault();
+            ConnectionStatus.Text=view.IsSynchronized?"GPS synchronized":"GPS disconnected / synchronizing";DrawMarkers();
+        }}catch(Exception ex){if(!ct.IsCancellationRequested){gps=null;GpsSources.ItemsSource=null;ConnectionStatus.Text=ex.Message;DrawMarkers();}}
+    }
+    private async Task WatchConsole(InterceptorClient current,CancellationToken ct)
+    {
+        try{await foreach(var view in current.WatchDatasetCacheAsync(DatasetKeys.Telescience,ct)){
+            if(ct.IsCancellationRequested)return;telesci=view;
+            var data=CurrentReading();
+            ConsoleStatus.Text=data is null?"Console unavailable":$"Bearing {data.BearingDegrees}; elevation {data.ElevationDegrees}; Z {data.Sector}; "+string.Join(" ",data.Messages??[]);
+            if(!view.IsSynchronized || data is null || data.Messages?.Any(m=>m?.Contains("Calibration required.",StringComparison.OrdinalIgnoreCase)==true||m?.Contains("Calibration successful.",StringComparison.OrdinalIgnoreCase)==true)==true){calibration=null;CalibrationStatus.Text="Calibration invalidated by console state.";}
+        }}catch(Exception ex){if(!ct.IsCancellationRequested){telesci=null;ConsoleStatus.Text=ex.Message;}}
+    }
+    private TelescienceReading? CurrentReading()
+    {
+        var target=(Targets.SelectedItem as ConsoleChoice)?.Target;
+        return target is not null&&telesci?.IsSynchronized==true?telesci.Records.FirstOrDefault(r=>r.Identity==target.Identity&&r.Generation==target.Generation)?.Value:null;
+    }
+    private async Task FindTargets(InterceptorClient c,CancellationToken ct)
+    {
+        if(!c.CanSubmitActions)return;
+        var previous=(Targets.SelectedItem as ConsoleChoice)?.Target;
+        var choices=(await c.Actions.GetTargetsAsync(ct)).Where(t=>t.InterfaceName=="Telesci").Select(t=>new ConsoleChoice(t)).ToArray();
+        if(ct.IsCancellationRequested)return;
+        Targets.ItemsSource=choices;Targets.SelectedItem=choices.FirstOrDefault(x=>x.Target.Identity==previous?.Identity&&x.Target.Generation==previous?.Generation)??(choices.Length==1?choices[0]:null);
+    }
+    private async void RefreshTargets(object s,RoutedEventArgs e){if(busy||client is null||connection is null)return;try{await FindTargets(client,connection.Token);}catch(Exception ex){ActionStatus.Text=ex.Message;}}
+    private void GpsChanged(object s,SelectionChangedEventArgs e)
+    {
+        var source=(GpsSources.SelectedItem as Source<GpsReading>)?.Record.Value;
+        Signals.ItemsSource=source?.Powered==true?(source.Signals??[]).Where(x=>x.Position is not null).Select(x=>new SignalChoice(x.Tag??"GPS",new(x.Position!.X,x.Position.Y,x.Position.Z))).ToArray():[];
+        DrawMarkers();
+    }
+    private void SignalSelected(object s,SelectionChangedEventArgs e){if(Signals.SelectedItem is SignalChoice signal)Select(signal.Position);}
+    private void TargetChanged(object s,SelectionChangedEventArgs e){calibration=null;if(CalibrationStatus is not null)CalibrationStatus.Text="Calibrate selected console.";}
+    private void CalibrationChanged(object s,TextChangedEventArgs e){calibration=null;if(CalibrationStatus is not null)CalibrationStatus.Text="Calibration needs calculation.";}
+    private async void PlanJump(object s,RoutedEventArgs e)
+    {
+        try{
+            var current=map??throw new InvalidOperationException("Load the origin sector map.");
+            var origin=Parse(Origin.Text);
+            if(origin.Z!=Level)throw new InvalidOperationException("Load the origin sector.");
+            var reading=CurrentReading();
+            if(reading?.TelepadLinked!=true)throw new InvalidOperationException("Select a synchronized linked console first.");
+            var powers=(reading.PowerOptions??[]).Where(p=>p.State is 1 or 2).Select(p=>p.Power).ToArray();
+            PlanStatus.Text="Calculating an informative manual jump...";
+            var plan=await Task.Run(()=>TelepadMath.PlanCalibration(origin,current.Width,current.Height,powers));
+            if(map!=current||Parse(Origin.Text)!=origin||Level!=origin.Z)throw new InvalidOperationException("Origin or map changed; plan again.");
+            if(plan is null){PlanStatus.Text="No guaranteed one-jump setting found. Try a larger safe area or more available power.";return;}
+            var aim=plan.Aim;
+            PlanStatus.Text=$"Manual jump: bearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}, Z {aim.Sector}. Possible landing X {plan.MinX}–{plan.MaxX}, Y {plan.MinY}–{plan.MaxY}. Verify the whole area is safe before jumping. Enter actual landing below.";
+        }catch(Exception ex){PlanStatus.Text=ex.Message;}
+    }
+    private void Calibrate(object s,RoutedEventArgs e)
+    {
+        calibration=null;
+        try{
+            if(CurrentReading()?.TelepadLinked!=true)throw new InvalidOperationException("Select a synchronized linked console first.");
+            var origin=Parse(Origin.Text);
+            var jumps=Jumps.Text.Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries).Select(line=>{
+                var v=line.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
+                if(v.Length!=6||v[0] is <-900 or >900||v[1] is <1 or >=90||!TelepadMath.Powers.Contains(v[2])||v[3]<1||v[4]<1||v[5] is <5 or >15)throw new FormatException("Invalid jump.");
+                return new Jump(v[0],v[1],v[2],new(v[3],v[4],v[5]));
+            }).ToArray();
+            if(map is null||jumps.Any(j=>j.Landing.Z!=Level||j.Landing.X<=1||j.Landing.X>=map.Width||j.Landing.Y<=1||j.Landing.Y>=map.Height))throw new InvalidOperationException("Load the landing sector map; edge/clamped jumps cannot calibrate reliably.");
+            var candidates=TelepadMath.Fit(origin,jumps);
+            if(candidates.Length==1){calibration=candidates[0];CalibrationStatus.Text=$"Bearing offset {calibration.Value.BearingOffset}; power offset {calibration.Value.PowerOffset}";}
+            else CalibrationStatus.Text=candidates.Length==0?"Inconsistent jump: verify origin, controls and observed landing.":$"{candidates.Length} offsets remain possible due to tile rounding. Plan an informative jump or add an independent observation.";
+        }catch(Exception ex){CalibrationStatus.Text=ex.Message;}
+    }
+    private async Task<Aim> Calculate()
+    {
+        var offset=calibration??throw new InvalidOperationException("Manual calibration required.");
+        var origin=Parse(Origin.Text);var destination=Parse(Destination.Text);
+        var reading=CurrentReading();
+        if(reading?.TelepadLinked!=true)throw new InvalidOperationException("No synchronized linked console.");
+        var powers=(reading.PowerOptions??[]).Where(p=>p.State is 1 or 2).Select(p=>p.Power).ToArray();
+        var result=await Task.Run(()=>TelepadMath.Solve(origin,destination,offset,powers));
+        var aim=result??throw new InvalidOperationException("No exact solution with available integer controls.");
+        AimStatus.Text=$"Bearing {aim.Bearing}°, elevation {aim.Elevation}°, power {aim.Power}, sector {aim.Sector}";
+        return aim;
+    }
+    private async void Preview(object s,RoutedEventArgs e){try{await Calculate();}catch(Exception ex){AimStatus.Text=ex.Message;}}
+    private async void Send(object s,RoutedEventArgs e)=>await Execute(true);
+    private async void Receive(object s,RoutedEventArgs e)=>await Execute(false);
+    private async Task Execute(bool send)
+    {
+        if(busy)return;busy=true;SendButton.IsEnabled=ReceiveButton.IsEnabled=false;
+        try{
+            var c=client??throw new InvalidOperationException("Connect first.");
+            var target=(Targets.SelectedItem as ConsoleChoice)?.Target??throw new InvalidOperationException("Select a console.");
+            var ct=connection!.Token;var origin=Origin.Text;var destination=Destination.Text;var offset=calibration;
+            var aim=await Calculate();
+            if(MessageBox.Show(this,$"{(send?"Send to":"Receive from")} {destination}?\\nBearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}.","Confirm teleport",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
+            void Verify(){
+                ct.ThrowIfCancellationRequested();
+                if((Targets.SelectedItem as ConsoleChoice)?.Target!=target||Origin.Text!=origin||Destination.Text!=destination||calibration!=offset||CurrentReading()?.TelepadLinked!=true)
+                    throw new InvalidOperationException("Target/calibration changed; aborted.");
             }
-        }
-
-        var results = await Task.WhenAll(tasks);
-
-        int finalWidth = CoordMax * TileSize;
-        int finalHeight = CoordMax * TileSize;
-        var finalBitmap = new WriteableBitmap(finalWidth, finalHeight, 96, 96, PixelFormats.Bgra32, null);
-
-        foreach (var (rect, bmp) in results)
-        {
-            int stride = bmp.PixelWidth * (bmp.Format.BitsPerPixel / 8);
-            byte[] pixels = new byte[stride * bmp.PixelHeight];
-            bmp.CopyPixels(pixels, stride, 0);
-            finalBitmap.WritePixels(rect, pixels, stride, 0);
-        }
-
-        using (var fs = new FileStream("final.png", FileMode.Create))
-        {
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(finalBitmap));
-            encoder.Save(fs);
-        }
-
-        UpdateLabel("Рендер завершён! Сохранено в final.png");
+            async Task Step(Func<Task<ActionReceipt>> call,Func<TelescienceReading,bool> confirmed){
+                Verify();if(CurrentReading() is {} existing&&confirmed(existing))return;
+                var receipt=await c.Actions.WaitAsync(await call(),ct);
+                if(receipt.State!="dispatched")throw new InvalidOperationException($"{receipt.State}: {receipt.Detail}");
+                using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                while(true){Verify();if(CurrentReading() is {} data&&confirmed(data))return;await Task.Delay(150,deadline.Token);}
+            }
+            await Step(()=>c.SetBearingAsync(target,aim.Bearing,ct),r=>r.BearingDegrees==aim.Bearing);
+            await Step(()=>c.SetElevationAsync(target,aim.Elevation,ct),r=>r.ElevationDegrees==aim.Elevation);
+            await Step(()=>c.SetPowerAsync(target,aim.Power,ct),r=>r.PowerOptions?.Any(p=>p.Power==aim.Power&&p.State==2)==true);
+            await Step(()=>c.SetSectorAsync(target,aim.Sector,ct),r=>r.Sector==aim.Sector);
+            Verify();var final=CurrentReading()!;
+            if(final.BearingDegrees!=aim.Bearing||final.ElevationDegrees!=aim.Elevation||final.Sector!=aim.Sector||final.PowerOptions?.Any(p=>p.Power==aim.Power&&p.State==2)!=true)throw new InvalidOperationException("Console settings changed.");
+            var receipt=await c.Actions.WaitAsync(await (send?c.SendAsync(target,ct):c.ReceiveAsync(target,ct)),ct);
+            ActionStatus.Text=$"{receipt.State}: {receipt.Detail}. Check console for actual teleport result. No automatic retry.";
+        }catch(Exception ex){ActionStatus.Text=ex.Message+" — verify console before retrying.";}finally{busy=false;SendButton.IsEnabled=ReceiveButton.IsEnabled=true;}
     }
-    
-    private void UpdateProgress(int done, int total)
-    {
-        string text = $"Прогресс: {done}/{total} ({(done * 100) / total}%)";
-        UpdateLabel(text);
-    }
-
-    private void UpdateLabel(string text)
-    {
-        Dispatcher.Invoke(() =>
-        {
-            ProgressLabel.Content = text;
-        });
-    }
-    
-    private BitmapSource RenderRegionToBitmap(Dmm dmm, int x1, int y1, int x2, int y2)
-    {
-        BufferedImage? bufImage = DmmDrawer.drawMap( dmm, MapRegion.of(x1, y1, x2, y2), FilterMode.IGNORE, "/area");
-
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        ImageIO.write(bufImage, "png", baos);
-        byte[] imageBytes = baos.toByteArray();
-
-        WriteableBitmap wb = new WriteableBitmap(MainWindow.TileSize * MainWindow.BatchSize, MainWindow.TileSize * MainWindow.BatchSize, 96, 96, PixelFormats.Bgra32, null);
-
-        wb.WritePixels(new Int32Rect(0, 0, MainWindow.TileSize * MainWindow.BatchSize, MainWindow.TileSize * MainWindow.BatchSize), imageBytes, MainWindow.TileSize * MainWindow.BatchSize * 4, 0);
-        return wb;
-    }
-
 }
