@@ -6,6 +6,7 @@ static void Check(bool ok,string label){if(!ok)throw new Exception(label);Consol
 var root=Path.GetFullPath(args[0]);
 var exe=SpacemanDmmMap.FindExecutable()??throw new Exception("dmm-tools not installed");
 var cache=Path.Combine(root,"cache");
+if(Directory.Exists(cache))Directory.Delete(cache,true);
 var dme=Path.Combine(root,"fixture.dme");
 var dmm=Path.Combine(root,"fixture.dmm");
 var a=await SpacemanDmmMap.OpenAsync(exe,dme,dmm,1,cacheRoot:cache);

@@ -37,7 +37,7 @@ public sealed class SpacemanDmmMap : IMapRenderer
         return File.Exists(bundled)?bundled:null;
     }
 
-    private static async Task<string> Fingerprint(string exe,string dme,string dmm,int layer,CancellationToken ct)
+    private static async Task<string> Fingerprint(string exe,string dme,string dmm,int layer,string cacheRoot,CancellationToken ct)
     {
         using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string value)=>hash.AppendData(Encoding.UTF8.GetBytes(value+"\n"));
@@ -46,7 +46,8 @@ public sealed class SpacemanDmmMap : IMapRenderer
         var root=Path.GetDirectoryName(dme)!;
         var opts=new EnumerationOptions{RecurseSubdirectories=true,IgnoreInaccessible=false,
             AttributesToSkip=FileAttributes.ReparsePoint};
-        foreach(var path in Directory.EnumerateFiles(root,"*",opts).Where(x=>Path.GetExtension(x).ToLowerInvariant() is ".dm" or ".dme" or ".dmm" or ".dmi" or ".png" or ".toml").Append(dme).Append(dmm).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        string cachePrefix=Path.TrimEndingDirectorySeparator(Path.GetFullPath(cacheRoot))+Path.DirectorySeparatorChar;
+        foreach(var path in Directory.EnumerateFiles(root,"*",opts).Where(x=>!x.StartsWith(cachePrefix,StringComparison.OrdinalIgnoreCase)).Where(x=>Path.GetExtension(x).ToLowerInvariant() is ".dm" or ".dme" or ".dmm" or ".dmi" or ".png" or ".toml").Append(dme).Append(dmm).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
             var info=new FileInfo(path);
@@ -94,7 +95,7 @@ public sealed class SpacemanDmmMap : IMapRenderer
         var root=Path.GetDirectoryName(dme)!;
         cacheRoot??=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GpsTrackerUltimate",FormatVersion);
         Directory.CreateDirectory(cacheRoot);
-        string key=await Fingerprint(exe,dme,dmm,layer,ct),dir=Path.Combine(cacheRoot,key);
+        string key=await Fingerprint(exe,dme,dmm,layer,cacheRoot,ct),dir=Path.Combine(cacheRoot,key);
         if(ReadManifest(dir,layer) is {} existing)return new(dir,existing,true);
         string staging=Path.Combine(cacheRoot,key+"."+Guid.NewGuid().ToString("N")+".tmp");
         Directory.CreateDirectory(staging);
@@ -134,7 +135,7 @@ public sealed class SpacemanDmmMap : IMapRenderer
             var manifest=new Manifest(width,height,layer,warning);
             File.WriteAllText(Path.Combine(staging,"manifest.json"),JsonSerializer.Serialize(manifest));
             ct.ThrowIfCancellationRequested();
-            if(await Fingerprint(exe,dme,dmm,layer,ct)!=key)throw new IOException("Source assets changed during rendering; reload the map.");
+            if(await Fingerprint(exe,dme,dmm,layer,cacheRoot,ct)!=key)throw new IOException("Source assets changed during rendering; reload the map.");
             // Publish only a complete cache. A concurrent successful compiler may win.
             if(Directory.Exists(dir)&&ReadManifest(dir,layer) is null)Directory.Delete(dir,true);
             try{Directory.Move(staging,dir);}
