@@ -34,8 +34,10 @@
     <ComboBox x:Name="Targets" SelectionChanged="TargetChanged"/>
     <TextBlock x:Name="ConsoleStatus" TextWrapping="Wrap"/>
     <TextBlock Text="Telepad origin (X Y Z)" Margin="0,8,0,0"/><TextBox x:Name="Origin" TextChanged="CalibrationChanged"/>
-    <TextBlock Text="Observed jumps (bearing elevation power X Y Z; one per line)" TextWrapping="Wrap" Margin="0,8,0,0"/>
+    <TextBlock Text="Observed jump (bearing elevation power X Y Z; extra lines optional)" TextWrapping="Wrap" Margin="0,8,0,0"/>
     <TextBox x:Name="Jumps" AcceptsReturn="True" Height="80" TextChanged="CalibrationChanged"/>
+    <Button Content="Plan one calibration jump" Click="PlanJump" Margin="0,4"/>
+    <TextBlock x:Name="PlanStatus" TextWrapping="Wrap"/>
     <Button Content="Calculate calibration" Click="Calibrate" Margin="0,4"/>
     <TextBlock x:Name="CalibrationStatus" TextWrapping="Wrap"/>
     <TextBlock Text="Destination (X Y Z)" Margin="0,8,0,0"/><TextBox x:Name="Destination"/>

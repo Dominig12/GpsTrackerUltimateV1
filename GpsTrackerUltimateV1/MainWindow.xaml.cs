@@ -161,6 +161,23 @@ public partial class MainWindow : Window
     private void SignalSelected(object s,SelectionChangedEventArgs e){if(Signals.SelectedItem is SignalChoice signal)Select(signal.Position);}
     private void TargetChanged(object s,SelectionChangedEventArgs e){calibration=null;if(CalibrationStatus is not null)CalibrationStatus.Text="Calibrate selected console.";}
     private void CalibrationChanged(object s,TextChangedEventArgs e){calibration=null;if(CalibrationStatus is not null)CalibrationStatus.Text="Calibration needs calculation.";}
+    private async void PlanJump(object s,RoutedEventArgs e)
+    {
+        try{
+            var current=map??throw new InvalidOperationException("Load the origin sector map.");
+            var origin=Parse(Origin.Text);
+            if(origin.Z!=Level)throw new InvalidOperationException("Load the origin sector.");
+            var reading=CurrentReading();
+            if(reading?.TelepadLinked!=true)throw new InvalidOperationException("Select a synchronized linked console first.");
+            var powers=(reading.PowerOptions??[]).Where(p=>p.State is 1 or 2).Select(p=>p.Power).ToArray();
+            PlanStatus.Text="Calculating an informative manual jump...";
+            var plan=await Task.Run(()=>TelepadMath.PlanCalibration(origin,current.Width,current.Height,powers));
+            if(map!=current||Parse(Origin.Text)!=origin||Level!=origin.Z)throw new InvalidOperationException("Origin or map changed; plan again.");
+            if(plan is null){PlanStatus.Text="No guaranteed one-jump setting found. Try a larger safe area or more available power.";return;}
+            var aim=plan.Aim;
+            PlanStatus.Text=$"Manual jump: bearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}, Z {aim.Sector}. Possible landing X {plan.MinX}–{plan.MaxX}, Y {plan.MinY}–{plan.MaxY}. Verify the whole area is safe before jumping. Enter actual landing below.";
+        }catch(Exception ex){PlanStatus.Text=ex.Message;}
+    }
     private void Calibrate(object s,RoutedEventArgs e)
     {
         calibration=null;
@@ -169,12 +186,13 @@ public partial class MainWindow : Window
             var origin=Parse(Origin.Text);
             var jumps=Jumps.Text.Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries).Select(line=>{
                 var v=line.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
-                if(v.Length!=6||v[0] is <-900 or >900||v[1] is <1 or >90||!TelepadMath.Powers.Contains(v[2])||v[3]<1||v[4]<1||v[5] is <5 or >15)throw new FormatException("Invalid jump.");
+                if(v.Length!=6||v[0] is <-900 or >900||v[1] is <1 or >=90||!TelepadMath.Powers.Contains(v[2])||v[3]<1||v[4]<1||v[5] is <5 or >15)throw new FormatException("Invalid jump.");
                 return new Jump(v[0],v[1],v[2],new(v[3],v[4],v[5]));
             }).ToArray();
+            if(map is null||jumps.Any(j=>j.Landing.Z!=Level||j.Landing.X<=1||j.Landing.X>=map.Width||j.Landing.Y<=1||j.Landing.Y>=map.Height))throw new InvalidOperationException("Load the landing sector map; edge/clamped jumps cannot calibrate reliably.");
             var candidates=TelepadMath.Fit(origin,jumps);
             if(candidates.Length==1){calibration=candidates[0];CalibrationStatus.Text=$"Bearing offset {calibration.Value.BearingOffset}; power offset {calibration.Value.PowerOffset}";}
-            else CalibrationStatus.Text=$"{candidates.Length} candidates; check jumps or add another.";
+            else CalibrationStatus.Text=candidates.Length==0?"Inconsistent jump: verify origin, controls and observed landing.":$"{candidates.Length} offsets remain possible due to tile rounding. Plan an informative jump or add an independent observation.";
         }catch(Exception ex){CalibrationStatus.Text=ex.Message;}
     }
     private async Task<Aim> Calculate()

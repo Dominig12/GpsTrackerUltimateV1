@@ -14,4 +14,21 @@ Check(TelepadMath.Solve(origin,new(100,100,1),offset,TelepadMath.Powers)==null,"
 Check(TelepadMath.Solve(origin,landing,offset,Array.Empty<int>())==null,"no power");
 Check(TelepadMath.Predict(origin,new(0,45,10,5),new(0,0))==new Point3(120,130,5),"north");
 Check(TelepadMath.Predict(origin,new(90,45,10,5),new(0,0))==new Point3(130,120,5),"east");
+foreach(var pad in new[]{origin,new Point3(15,20,5),new Point3(240,240,5)})
+{
+    var plan=TelepadMath.PlanCalibration(pad,255,255,TelepadMath.Powers);
+    Check(plan is not null,"one-jump plan");
+    var points=new HashSet<Point3>();
+    for(int p=-4;p<=0;p++)for(int bearing=-10;bearing<=10;bearing++)
+    {
+        var expected=new Calibration(bearing,p);
+        var target=TelepadMath.Predict(pad,plan!.Aim,expected);
+        Check(points.Add(target),"unique observation");
+        Check(target.X>1&&target.X<255&&target.Y>1&&target.Y<255,"no clamp");
+        Check(TelepadMath.Fit(pad,new[]{new Jump(plan.Aim.Bearing,plan.Aim.Elevation,plan.Aim.Power,target)}).SequenceEqual(new[]{expected}),"single jump inverse");
+    }
+}
+Check(TelepadMath.PlanCalibration(origin,255,255,new[]{5}) is null,"insufficient information");
+var ambiguousLanding=TelepadMath.Predict(origin,new(0,45,10,5),new(0,0));
+Check(TelepadMath.Fit(origin,new[]{new Jump(0,45,10,ambiguousLanding)}).Length>1,"short jump ambiguity");
 Console.WriteLine("Telepad math checks passed.");
