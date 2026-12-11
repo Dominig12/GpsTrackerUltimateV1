@@ -12,3 +12,15 @@ Check(!cache.TryGet(4,out _)&&cache.Weight==10,"oversized ignored");
 cache.Clear();Check(cache.Count==0&&cache.Weight==0,"clear");
 for(int i=0;i<10000;i++){cache.Put(i,"x",3);if(cache.Weight>10)throw new Exception("unbounded cache");}
 Console.WriteLine("PASS 10000 insertions remain bounded");
+
+var folder=Path.Combine(Path.GetTempPath(),"gps-catalog-"+Guid.NewGuid().ToString("N"));
+try{
+    var file=Path.Combine(folder,"maps.json");
+    Check(MapCatalog.Load(file).Length==0,"missing catalog");
+    var a1=new MapAssignment(5,"C:/source/test.dme","C:/source/map.dmm",null,false,2);
+    var a2=a1 with{Z=8,Layer=1};
+    MapCatalog.Save(new[]{a2,a1},file);
+    Check(MapCatalog.Load(file).SequenceEqual(new[]{a1,a2}),"map catalog roundtrip");
+    MapCatalog.Save(new[]{a2},file);
+    Check(MapCatalog.Load(file).SequenceEqual(new[]{a2}),"forget sector persists");
+}finally{if(Directory.Exists(folder))Directory.Delete(folder,true);}

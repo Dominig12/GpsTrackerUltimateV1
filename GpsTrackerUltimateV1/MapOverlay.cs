@@ -36,7 +36,12 @@ public sealed class MapOverlay : FrameworkElement
         }
         if(origin is {} a&&target is {} b&&OnMap(a)&&OnMap(b))
             dc.DrawLine(new Pen(Brushes.Orange,1.5/zoom){DashStyle=DashStyles.Dash},P(a),P(b));
-        foreach(var m in markers){
+        IEnumerable<MapMarker> DrawOrder(){
+            foreach(var marker in markers)yield return marker;
+            if(origin is {} pad)yield return new(pad,"Telepad",Brushes.DeepSkyBlue);
+            if(target is {} dest)yield return new(dest,"Target",Brushes.Orange);
+        }
+        foreach(var m in DrawOrder()){
             if(!OnMap(m.Point))continue;
             var point=P(m.Point);
             var extent=visible;extent.Inflate(160/zoom,40/zoom);

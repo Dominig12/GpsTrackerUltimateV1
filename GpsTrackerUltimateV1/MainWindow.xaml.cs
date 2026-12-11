@@ -1,4 +1,6 @@
 using System.IO;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
@@ -30,6 +32,8 @@ public partial class MainWindow : Window
     private bool ready;
     private string? lastDme;
     private string? signalFilter;
+    private MapMarker[] gpsMarkers=[];
+    private readonly ObservableCollection<SignalChoice> signalRows=new();
     private bool rendering, renderAgain, busy;
     private Point? pan;
     private HttpClient? http;
@@ -59,13 +63,23 @@ public partial class MainWindow : Window
     private Point3? selected;
     private sealed record Source<T>(DatasetRecord<T> Record,string Label) { public override string ToString()=>Label; }
     private sealed record ConsoleChoice(ActionTarget Target) { public override string ToString()=>Target.Identity.SourceId+" / "+Target.WindowKey; }
-    private sealed record SignalChoice(string Tag,Point3 Position) { public override string ToString()=>$"{Tag}  {Position.X}, {Position.Y}, {Position.Z}"; }
+    private sealed class SignalChoice(string tag,Point3 position):INotifyPropertyChanged
+    {
+        public string Tag {get;}=tag;
+        public Point3 Position {get;private set;}=position;
+        public string Label=>$"{Tag}  {Position.X}, {Position.Y}, {Position.Z}";
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public void Update(Point3 next){if(Position==next)return;Position=next;PropertyChanged?.Invoke(this,new(nameof(Label)));}
+        public override string ToString()=>Label;
+    }
     public MainWindow()
     {
         InitializeComponent();
         gpsTimer.Tick+=(_,_)=>{if(gpsDirty){gpsDirty=false;UpdateGpsChoices();UpdateGpsPresentation();}};
         previewTimer.Tick+=async (_,_)=>{previewTimer.Stop();if(!busy)await RefreshPreview();};
         ready=true;
+        Signals.ItemsSource=signalRows;
+        Signals.DisplayMemberPath=nameof(SignalChoice.Label);
         gpsTimer.Start();
         Loaded+=(_,_)=>RestoreMaps();
         Closed+=(_,_)=>{gpsTimer.Stop();previewTimer.Stop();mapLoad?.Cancel();connection?.Cancel();http?.Dispose();};
@@ -143,6 +157,7 @@ public partial class MainWindow : Window
         }
         MapStatus.Text=$"{map.Width} × {map.Height} — {map.Description}";
         if(FollowGps.IsChecked==true&&SelectedGps()?.Value is {Powered:true,Position:{} own}&&own.Z==z)Center(new(own.X,own.Y,own.Z));
+        else if(selected is {} destination&&destination.Z==z)Center(destination);
         DrawMarkers();QueuePreview();_=RenderVisible();
     }
     private void UpdateSectorChoices()
@@ -255,17 +270,10 @@ public partial class MainWindow : Window
     private void DrawMarkers()
     {
         if(!ready||Markers is null||Viewport is null||Scale is null)return;
-        var values=new List<MapMarker>();
-        if(SelectedGps()?.Value is {Powered:true} value){
-            if(value.Position is {} own)values.Add(new(new(own.X,own.Y,own.Z),value.Tag??"GPS",Brushes.Cyan));
-            foreach(var signal in value.Signals??[])if(signal.Position is {} pos)values.Add(new(new(pos.X,pos.Y,pos.Z),signal.Tag??"GPS",Brushes.Lime));
-        }
         Point3? pad=null;
         if(Origin is not null)try{pad=Parse(Origin.Text);}catch(FormatException){}catch(OverflowException){}
-        if(pad is {} point)values.Add(new(point,"Telepad",Brushes.DeepSkyBlue));
-        if(selected is {} dest)values.Add(new(dest,"Target",Brushes.Orange));
         double scale=Scale.ScaleX;
-        Markers.Update(values.ToArray(),map?.Width??0,map?.Height??0,Level,scale,
+        Markers.Update(gpsMarkers,map?.Width??0,map?.Height??0,Level,scale,
             new Rect(Viewport.HorizontalOffset/scale,Viewport.VerticalOffset/scale,Math.Max(0,Viewport.ViewportWidth/scale),Math.Max(0,Viewport.ViewportHeight/scale)),pad,selected,jumpPlan);
     }
     private void QueuePreview()
@@ -292,7 +300,7 @@ public partial class MainWindow : Window
     }
     private async void Connect(object s,RoutedEventArgs e)
     {
-        if(busy)return;connection?.Cancel();http?.Dispose();client=null;gps=null;telesci=null;Targets.ItemsSource=null;GpsSources.ItemsSource=null;InvalidateCalibration("Recalibrate after reconnect.");
+        if(busy)return;connection?.Cancel();http?.Dispose();client=null;gps=null;telesci=null;gpsMarkers=[];gpsDirty=false;Targets.ItemsSource=null;GpsSources.ItemsSource=null;UpdateGpsPresentation();InvalidateCalibration("Recalibrate after reconnect.");
         var token=(connection=new()).Token;
         try{
             http=new(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false}){BaseAddress=new Uri(Endpoint.Text),Timeout=Timeout.InfiniteTimeSpan};
@@ -313,7 +321,7 @@ public partial class MainWindow : Window
                 await Dispatcher.InvokeAsync(()=>{
                     if(ct.IsCancellationRequested)return;
                     gps=view;
-                    if(!view.IsSynchronized){jumpPlan=null;planGpsIdentity=null;PlanStatus.Text="GPS disconnected; plan again or enter observed landing manually.";UpdateGpsChoices();UpdateGpsPresentation();}
+                    if(!view.IsSynchronized){gpsDirty=false;jumpPlan=null;planGpsIdentity=null;PlanStatus.Text="GPS disconnected; plan again or enter observed landing manually.";UpdateGpsChoices();UpdateGpsPresentation();}
                     else gpsDirty=true;
                 },DispatcherPriority.Background,ct);
             }
@@ -406,15 +414,27 @@ public partial class MainWindow : Window
         if(Signals is null||GpsPosition is null)return;
         var source=SelectedGps()?.Value;
         var items=source?.Powered==true?(source.Signals??[]).Where(x=>x.Position is not null).Select(x=>new SignalChoice(x.Tag??"GPS",new(x.Position!.X,x.Position.Y,x.Position.Z))).ToArray():[];
-        if(!string.IsNullOrWhiteSpace(signalFilter))items=items.Where(x=>x.ToString().Contains(signalFilter,StringComparison.OrdinalIgnoreCase)).ToArray();
+        var markerList=new List<MapMarker>(items.Length+1);
+        if(source?.Powered==true&&source.Position is {} ownMarker)markerList.Add(new(new(ownMarker.X,ownMarker.Y,ownMarker.Z),source.Tag??"GPS",Brushes.Cyan));
+        markerList.AddRange(items.Select(x=>new MapMarker(x.Position,x.Tag,Brushes.Lime)));
+        gpsMarkers=markerList.ToArray();
+        if(!string.IsNullOrWhiteSpace(signalFilter))items=items.Where(x=>x.Label.Contains(signalFilter,StringComparison.OrdinalIgnoreCase)).ToArray();
+        // Keep list objects stable as coordinates change. Match unique tags;
+        // duplicate tags cannot be safely tracked as identities.
         var old=Signals.SelectedItem as SignalChoice;
-        if(Signals.ItemsSource is not SignalChoice[] previous||!previous.SequenceEqual(items))
-        {
-            // Do not move the selected teleport target as a side effect of live updates.
-            updatingGpsChoices=true;
-            try{Signals.ItemsSource=items;Signals.SelectedItem=items.FirstOrDefault(x=>x==old);}
-            finally{updatingGpsChoices=false;}
-        }
+        updatingGpsChoices=true;
+        try{
+            if(signalRows.Select(x=>x.Tag).SequenceEqual(items.Select(x=>x.Tag))&&items.Select(x=>x.Tag).Distinct().Count()==items.Length){
+                for(int index=0;index<items.Length;index++)signalRows[index].Update(items[index].Position);
+            }else if(!signalRows.Select(x=>(x.Tag,x.Position)).SequenceEqual(items.Select(x=>(x.Tag,x.Position)))){
+                signalRows.Clear();
+                foreach(var item in items)signalRows.Add(item);
+                if(old is not null){
+                    var matches=signalRows.Where(x=>x.Tag==old.Tag).ToArray();
+                    Signals.SelectedItem=matches.Length==1?matches[0]:matches.FirstOrDefault(x=>x.Position==old.Position);
+                }
+            }
+        }finally{updatingGpsChoices=false;}
         GpsPosition.Text=source?.Powered==true&&source.Position is {} own?$"GPS {source.Tag}: {own.X}, {own.Y}, {own.Z} — {source.Area}":"No current GPS position";
         if(source?.Powered==true&&source.Position is {} ownPos){
             var point=new Point3(ownPos.X,ownPos.Y,ownPos.Z);
