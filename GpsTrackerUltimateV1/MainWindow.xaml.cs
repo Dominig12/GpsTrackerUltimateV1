@@ -16,7 +16,6 @@ namespace GpsTrackerUltimateV1;
 public partial class MainWindow : Window
 {
     private IMapRenderer? map;
-    private int visibleLod=-1;
     private CancellationTokenSource? mapLoad, connection;
     private readonly Dictionary<(int,int),Image> chunks=new();
     private readonly Dictionary<(int,int),int> chunkLods=new();
@@ -26,7 +25,11 @@ public partial class MainWindow : Window
     private bool gpsDirty;
     private long previewVersion;
     private Point3? lastFollow;
-    private readonly Dictionary<int,(IMapRenderer Map,string Dme,string Dmm,string? Exe,bool Legacy,int Layer)> sectors=new();
+    private readonly Dictionary<int,IMapRenderer> sectors=new();
+    private readonly Dictionary<int,MapAssignment> assignments=new();
+    private bool ready;
+    private string? lastDme;
+    private string? signalFilter;
     private bool rendering, renderAgain, busy;
     private Point? pan;
     private HttpClient? http;
@@ -62,7 +65,9 @@ public partial class MainWindow : Window
         InitializeComponent();
         gpsTimer.Tick+=(_,_)=>{if(gpsDirty){gpsDirty=false;UpdateGpsChoices();UpdateGpsPresentation();}};
         previewTimer.Tick+=async (_,_)=>{previewTimer.Stop();if(!busy)await RefreshPreview();};
+        ready=true;
         gpsTimer.Start();
+        Loaded+=(_,_)=>RestoreMaps();
         Closed+=(_,_)=>{gpsTimer.Stop();previewTimer.Stop();mapLoad?.Cancel();connection?.Cancel();http?.Dispose();};
     }
     private static Point3 Parse(string value)
@@ -74,7 +79,7 @@ public partial class MainWindow : Window
     private int Level=>int.TryParse(MapZ?.Text,out int z)?z:-1;
     private async void LoadMap(object sender,RoutedEventArgs e)
     {
-        var dme=new OpenFileDialog{Filter="BYOND project|*.dme"};if(dme.ShowDialog()!=true)return;
+        var dme=new OpenFileDialog{Filter="BYOND project|*.dme",FileName=lastDme??""};if(dme.ShowDialog()!=true)return;
         var dmm=new OpenFileDialog{Filter="BYOND map|*.dmm",InitialDirectory=System.IO.Path.GetDirectoryName(dme.FileName)};if(dmm.ShowDialog()!=true)return;
         bool legacy=Backend.SelectedIndex==1;
         string? exe=null;
@@ -86,42 +91,75 @@ public partial class MainWindow : Window
             }
         }
         if(!int.TryParse(DmmLayer.Text,out int layer)||layer<1||legacy&&layer!=1){MapStatus.Text="Invalid DMM layer (IKVM supports layer 1).";return;}
-        mapLoad?.Cancel();var token=(mapLoad=new()).Token;
         int liveZ=Level;
         if(liveZ<1){MapStatus.Text="Enter a valid live Z.";return;}
-        MapStatus.Text="Compiling map assets (current map stays usable)...";
+        var assignment=new MapAssignment(liveZ,dme.FileName,dmm.FileName,exe,legacy,layer);
+        await LoadAssignedMap(assignment,true);
+    }
+    private void RestoreMaps()
+    {
+        try{
+            foreach(var entry in MapCatalog.Load())assignments[entry.Z]=entry;
+            lastDme=assignments.Values.FirstOrDefault()?.Dme;
+            UpdateSectorChoices();
+            if(assignments.ContainsKey(Level))_=SwitchSector(Level);
+            else if(assignments.Count>0)MapZ.Text=assignments.Keys.Min().ToString();
+        }catch(Exception ex){MapStatus.Text="Map catalog: "+ex.Message;}
+    }
+    private async Task LoadAssignedMap(MapAssignment assignment,bool save)
+    {
+        mapLoad?.Cancel();var token=(mapLoad=new()).Token;
+        MapStatus.Text=$"Preparing map Z {assignment.Z}...";
         try {
-            IMapRenderer result=legacy
-                ?await Task.Run(()=>MapRenderer.Open(dme.FileName,dmm.FileName),token)
-                :await Task.Run(()=>SpacemanDmmMap.OpenAsync(exe!,dme.FileName,dmm.FileName,layer,token),token);
+            IMapRenderer result=assignment.Legacy
+                ?await Task.Run(()=>MapRenderer.Open(assignment.Dme,assignment.Dmm),token)
+                :await Task.Run(()=>SpacemanDmmMap.OpenAsync(assignment.Exe is {} exe&&File.Exists(exe)?exe:SpacemanDmmMap.FindExecutable()??throw new IOException("Install SpacemanDMM first."),assignment.Dme,assignment.Dmm,assignment.Layer,token),token);
             if(token.IsCancellationRequested)return;
-            sectors[liveZ]=(result,dme.FileName,dmm.FileName,exe,legacy,layer);
-            if(Level==liveZ)ActivateMap(liveZ);
-            else MapStatus.Text=$"Prepared Z {liveZ}; select it in the Z list.";
+            sectors[assignment.Z]=result;
+            if(save){
+                assignments[assignment.Z]=assignment;lastDme=assignment.Dme;
+                try{MapCatalog.Save(assignments.Values);}catch(Exception ex){ActionStatus.Text="Could not save map catalog: "+ex.Message;}
+            }
+            if(Level==assignment.Z)ActivateMap(assignment.Z);
+            else MapStatus.Text=$"Prepared Z {assignment.Z}; select it in the Z list.";
             UpdateSectorChoices();
         }catch(Exception ex){if(!token.IsCancellationRequested)MapStatus.Text=ex.Message;}
+    }
+    private async Task SwitchSector(int z)
+    {
+        // Cancel old compilation on sector change; never relabel a different map.
+        mapLoad?.Cancel();ActivateMap(z);
+        if(!sectors.ContainsKey(z)&&assignments.TryGetValue(z,out var entry))await LoadAssignedMap(entry,false);
     }
     private void ActivateMap(int z)
     {
         if(!sectors.TryGetValue(z,out var entry)){
-            map=null;visibleLod=-1;chunks.Clear();chunkLods.Clear();decoded.Clear();Tiles.Children.Clear();
-            Surface.Width=Surface.Height=0;MapStatus.Text=$"No map assigned to live Z {z}";DrawMarkers();return;
+            map=null;chunks.Clear();chunkLods.Clear();decoded.Clear();Tiles.Children.Clear();
+            Surface.Width=Surface.Height=0;MapStatus.Text=$"No prepared map for live Z {z}";DrawMarkers();return;
         }
-        if(map!=entry.Map){
-            map=entry.Map;visibleLod=-1;chunks.Clear();chunkLods.Clear();decoded.Clear();Tiles.Children.Clear();
+        if(map!=entry){
+            map=entry;chunks.Clear();chunkLods.Clear();decoded.Clear();Tiles.Children.Clear();
             Surface.Width=map.Width*32;Surface.Height=map.Height*32;
         }
         MapStatus.Text=$"{map.Width} × {map.Height} — {map.Description}";
-        DrawMarkers();_=RenderVisible();
+        if(FollowGps.IsChecked==true&&SelectedGps()?.Value is {Powered:true,Position:{} own}&&own.Z==z)Center(new(own.X,own.Y,own.Z));
+        DrawMarkers();QueuePreview();_=RenderVisible();
     }
     private void UpdateSectorChoices()
     {
-        SectorChoices.ItemsSource=sectors.Keys.Order().ToArray();
-        SectorChoices.SelectedItem=sectors.ContainsKey(Level)?Level:null;
+        SectorChoices.ItemsSource=assignments.Keys.Union(sectors.Keys).Order().ToArray();
+        SectorChoices.SelectedItem=assignments.ContainsKey(Level)||sectors.ContainsKey(Level)?Level:null;
     }
     private void SectorSelected(object s,SelectionChangedEventArgs e)
     {
-        if(SectorChoices.SelectedItem is int z&&z!=Level)MapZ.Text=z.ToString();
+        if(ready&&SectorChoices.SelectedItem is int z&&z!=Level)MapZ.Text=z.ToString();
+    }
+    private void ForgetSector(object s,RoutedEventArgs e)
+    {
+        int z=Level;if(!assignments.ContainsKey(z)&&!sectors.ContainsKey(z))return;
+        if(MessageBox.Show(this,$"Forget the map assigned to live Z {z}? (Cached images remain on disk.)","Forget map",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
+        mapLoad?.Cancel();assignments.Remove(z);sectors.Remove(z);ActivateMap(z);UpdateSectorChoices();
+        try{MapCatalog.Save(assignments.Values);}catch(Exception ex){MapStatus.Text=ex.Message;}
     }
     private async Task RenderVisible()
     {
@@ -131,7 +169,6 @@ public partial class MainWindow : Window
                 renderAgain=false;var current=map;if(current is null)return;
                 double size=IMapRenderer.Chunk*IMapRenderer.Tile,scale=Scale.ScaleX;
                 int lod=current is SpacemanDmmMap?Math.Clamp((int)Math.Floor(Math.Log2(1/scale)),0,3):0;
-                visibleLod=lod;
                 int x0=Math.Max(0,(int)(Viewport.HorizontalOffset/scale/size)-1);
                 int y0=Math.Max(0,(int)(Viewport.VerticalOffset/scale/size)-1);
                 int x1=Math.Min((current.Width-1)/16,(int)((Viewport.HorizontalOffset+Viewport.ViewportWidth)/scale/size)+1);
@@ -160,7 +197,7 @@ public partial class MainWindow : Window
                         image.Source=bitmap;chunkLods[k]=lod;
                     }
                     // Yield even on all-cache-hit batches, and coalesce scroll requests.
-                    await Dispatcher.Yield(DispatcherPriority.Background);
+                    await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
                     if(renderAgain)break;
                 }
             }while(renderAgain);
@@ -195,7 +232,7 @@ public partial class MainWindow : Window
     private void CenterGps(object s,RoutedEventArgs e)
     {
         if(SelectedGps()?.Value is {Powered:true,Position:{} pos}){
-            if(sectors.ContainsKey(pos.Z)&&Level!=pos.Z)MapZ.Text=pos.Z.ToString();
+            if(assignments.ContainsKey(pos.Z)&&Level!=pos.Z)MapZ.Text=pos.Z.ToString();
             Center(new(pos.X,pos.Y,pos.Z));
         }
     }
@@ -212,12 +249,12 @@ public partial class MainWindow : Window
     private void Select(Point3 p){selected=p;Destination.Text=$"{p.X} {p.Y} {p.Z}";DrawMarkers();}
     private void MapZChanged(object s,TextChangedEventArgs e)
     {
-        if(Markers is null||SectorChoices is null)return;
-        ActivateMap(Level);UpdateSectorChoices();
+        if(!ready||Markers is null||SectorChoices is null)return;
+        _=SwitchSector(Level);UpdateSectorChoices();
     }
     private void DrawMarkers()
     {
-        if(Markers is null||Viewport is null||Scale is null)return;
+        if(!ready||Markers is null||Viewport is null||Scale is null)return;
         var values=new List<MapMarker>();
         if(SelectedGps()?.Value is {Powered:true} value){
             if(value.Position is {} own)values.Add(new(new(own.X,own.Y,own.Z),value.Tag??"GPS",Brushes.Cyan));
@@ -233,7 +270,7 @@ public partial class MainWindow : Window
     }
     private void QueuePreview()
     {
-        if(AimStatus is null||SendButton is null)return;
+        if(!ready||AimStatus is null||SendButton is null||ReceiveButton is null)return;
         previewVersion++;previewTimer.Stop();SendButton.IsEnabled=ReceiveButton.IsEnabled=false;
         if(!busy)previewTimer.Start();
     }
@@ -369,6 +406,7 @@ public partial class MainWindow : Window
         if(Signals is null||GpsPosition is null)return;
         var source=SelectedGps()?.Value;
         var items=source?.Powered==true?(source.Signals??[]).Where(x=>x.Position is not null).Select(x=>new SignalChoice(x.Tag??"GPS",new(x.Position!.X,x.Position.Y,x.Position.Z))).ToArray():[];
+        if(!string.IsNullOrWhiteSpace(signalFilter))items=items.Where(x=>x.ToString().Contains(signalFilter,StringComparison.OrdinalIgnoreCase)).ToArray();
         var old=Signals.SelectedItem as SignalChoice;
         if(Signals.ItemsSource is not SignalChoice[] previous||!previous.SequenceEqual(items))
         {
@@ -381,13 +419,21 @@ public partial class MainWindow : Window
         if(source?.Powered==true&&source.Position is {} ownPos){
             var point=new Point3(ownPos.X,ownPos.Y,ownPos.Z);
             if(FollowGps?.IsChecked==true&&point!=lastFollow){
-                if(sectors.ContainsKey(point.Z)&&Level!=point.Z)MapZ.Text=point.Z.ToString();
+                if(assignments.ContainsKey(point.Z)&&Level!=point.Z)MapZ.Text=point.Z.ToString();
                 Center(point);lastFollow=point;
             }
         }else lastFollow=null;
         DrawMarkers();
     }
-    private void SignalSelected(object s,SelectionChangedEventArgs e){if(!updatingGpsChoices&&Signals.SelectedItem is SignalChoice signal){FollowGps.IsChecked=false;Select(signal.Position);if(sectors.ContainsKey(signal.Position.Z)&&Level!=signal.Position.Z)MapZ.Text=signal.Position.Z.ToString();Center(signal.Position);}}
+    private void FilterSignals(object s,TextChangedEventArgs e)
+    {
+        if(!ready)return;signalFilter=SignalFilter.Text;UpdateGpsPresentation();
+    }
+    private void FollowChanged(object s,RoutedEventArgs e)
+    {
+        if(!ready)return;lastFollow=null;if(FollowGps.IsChecked==true)CenterGps(s,e);
+    }
+    private void SignalSelected(object s,SelectionChangedEventArgs e){if(!updatingGpsChoices&&Signals.SelectedItem is SignalChoice signal){FollowGps.IsChecked=false;Select(signal.Position);if(assignments.ContainsKey(signal.Position.Z)&&Level!=signal.Position.Z)MapZ.Text=signal.Position.Z.ToString();Center(signal.Position);}}
     private void TargetChanged(object s,SelectionChangedEventArgs e){if(!updatingTargets)ApplyTargetSelection();}
     private void ApplyTargetSelection()
     {
@@ -466,7 +512,7 @@ public partial class MainWindow : Window
     {
         var offset=calibration??throw new InvalidOperationException("Manual calibration required.");
         var origin=Parse(Origin.Text);var destination=Parse(Destination.Text);
-        if(sectors.TryGetValue(destination.Z,out var sector)&&(destination.X>sector.Map.Width||destination.Y>sector.Map.Height))throw new InvalidOperationException("Destination outside the mapped sector.");
+        if(sectors.TryGetValue(destination.Z,out var sector)&&(destination.X>sector.Width||destination.Y>sector.Height))throw new InvalidOperationException("Destination outside the mapped sector.");
         var reading=CurrentReading();
         if(reading?.TelepadLinked!=true)throw new InvalidOperationException("No synchronized linked console.");
         var powers=(reading.PowerOptions??[]).Where(p=>p.State is 1 or 2).Select(p=>p.Power).ToArray();
@@ -486,7 +532,7 @@ public partial class MainWindow : Window
             var target=(Targets.SelectedItem as ConsoleChoice)?.Target??throw new InvalidOperationException("Select a console.");
             var ct=connection!.Token;var origin=Origin.Text;var destination=Destination.Text;var offset=calibration;
             var aim=await Calculate();
-            if(MessageBox.Show(this,$"{(send?"Send to":"Receive from")} {destination}?\\nBearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}.","Confirm teleport",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
+            if(ConfirmJump.IsChecked!=false&&MessageBox.Show(this,$"{(send?"Send to":"Receive from")} {destination}?\\nBearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}.","Confirm teleport",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
             void Verify(){
                 ct.ThrowIfCancellationRequested();
                 if(!SameTarget((Targets.SelectedItem as ConsoleChoice)?.Target,target)||Origin.Text!=origin||Destination.Text!=destination||calibration!=offset||CurrentReading()?.TelepadLinked!=true)

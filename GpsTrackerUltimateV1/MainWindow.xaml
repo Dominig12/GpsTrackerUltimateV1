@@ -11,8 +11,9 @@
     <TextBlock Text=" DMM layer:" VerticalAlignment="Center"/><TextBox x:Name="DmmLayer" Text="1" Width="36"/>
     <Button Content="Load DME / DMM" Click="LoadMap" Padding="12,6"/>
     <ComboBox x:Name="SectorChoices" Width="62" SelectionChanged="SectorSelected" ToolTip="Prepared live Z sectors"/>
+    <Button Content="Forget" Click="ForgetSector" Padding="6,3"/>
     <TextBlock Text="   Map Z:" VerticalAlignment="Center"/><TextBox x:Name="MapZ" Text="5" Width="44" TextChanged="MapZChanged"/>
-    <Button Content="Fit" Click="FitMap" Padding="8,3"/><Button Content="GPS" Click="CenterGps" Padding="8,3"/><CheckBox x:Name="FollowGps" Content="Follow" Foreground="#E5EDF5" Margin="6,0" VerticalAlignment="Center"/>
+    <Button Content="Fit" Click="FitMap" Padding="8,3"/><Button Content="GPS" Click="CenterGps" Padding="8,3"/><CheckBox x:Name="FollowGps" Content="Follow" Checked="FollowChanged" Unchecked="FollowChanged" Foreground="#E5EDF5" Margin="6,0" VerticalAlignment="Center"/>
     <Button Content="−" Click="ZoomOut" Width="34"/><Button Content="+" Click="ZoomIn" Width="34"/>
     <TextBlock x:Name="MapStatus" Margin="12,0" VerticalAlignment="Center"/>
    </WrapPanel>
@@ -29,6 +30,7 @@
     <TextBlock Text="TELEPORT TARGET" FontWeight="Bold" FontSize="16"/>
     <TextBox x:Name="Destination" TextChanged="DestinationChanged" Margin="0,6"/>
     <TextBlock x:Name="AimStatus" TextWrapping="Wrap" Margin="0,4"/>
+    <CheckBox x:Name="ConfirmJump" Content="Confirm each jump" IsChecked="True" Foreground="#E5EDF5" Margin="0,4"/>
     <UniformGrid Columns="2"><Button x:Name="SendButton" Content="Send" Click="Send" IsEnabled="False" Padding="8"/><Button x:Name="ReceiveButton" Content="Receive" Click="Receive" IsEnabled="False" Padding="8"/></UniformGrid>
     <TextBlock x:Name="ActionStatus" TextWrapping="Wrap" Margin="0,8"/>
    </StackPanel></Border>
@@ -41,6 +43,7 @@
     <TextBlock x:Name="ConnectionStatus" TextWrapping="Wrap"/>
     <TextBlock Text="GPS source" Margin="0,12,0,2"/><ComboBox x:Name="GpsSources" SelectionChanged="GpsChanged"/>
     <TextBlock x:Name="GpsPosition" TextWrapping="Wrap" Margin="0,3"/>
+    <TextBlock Text="Filter GPS signals" Margin="0,6,0,2"/><TextBox x:Name="SignalFilter" TextChanged="FilterSignals"/>
     <ListBox x:Name="Signals" Height="160" SelectionChanged="SignalSelected" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"/>
     <TextBlock Text="TELEPAD" FontWeight="Bold" FontSize="18" Margin="0,12,0,0"/>
     <Button Content="Refresh console targets" Click="RefreshTargets" Margin="0,4"/>
