@@ -14,7 +14,8 @@ using Interceptor.Sdk;
 namespace GpsTrackerUltimateV1;
 public partial class MainWindow : Window
 {
-    private MapRenderer? map;
+    private IMapRenderer? map;
+    private int visibleLod=-1;
     private CancellationTokenSource? mapLoad, connection;
     private readonly Dictionary<(int,int),Image> chunks=new();
     private bool rendering, renderAgain, busy;
@@ -57,13 +58,25 @@ public partial class MainWindow : Window
     {
         var dme=new OpenFileDialog{Filter="BYOND project|*.dme"};if(dme.ShowDialog()!=true)return;
         var dmm=new OpenFileDialog{Filter="BYOND map|*.dmm",InitialDirectory=System.IO.Path.GetDirectoryName(dme.FileName)};if(dmm.ShowDialog()!=true)return;
+        bool legacy=Backend.SelectedIndex==1;
+        string? exe=null;
+        if(!legacy){
+            exe=SpacemanDmmMap.FindExecutable();
+            if(exe is null){
+                var picker=new OpenFileDialog{Title="Select SpacemanDMM dmm-tools.exe (or run tools/install-spacemandmm.ps1)",Filter="dmm-tools|dmm-tools.exe"};
+                if(picker.ShowDialog()!=true)return;exe=picker.FileName;
+            }
+        }
+        if(!int.TryParse(DmmLayer.Text,out int layer)||layer<1||legacy&&layer!=1){MapStatus.Text="Invalid DMM layer (IKVM supports layer 1).";return;}
         mapLoad?.Cancel();var token=(mapLoad=new()).Token;
-        map=null;chunks.Clear();Tiles.Children.Clear();Markers.Children.Clear();MapStatus.Text="Loading source assets...";
+        map=null;visibleLod=-1;chunks.Clear();Tiles.Children.Clear();Markers.Children.Clear();MapStatus.Text="Compiling map assets...";
         try {
-            var result=await Task.Run(()=>MapRenderer.Open(dme.FileName,dmm.FileName),token);
+            IMapRenderer result=legacy
+                ?await Task.Run(()=>MapRenderer.Open(dme.FileName,dmm.FileName),token)
+                :await Task.Run(()=>SpacemanDmmMap.OpenAsync(exe!,dme.FileName,dmm.FileName,layer,token),token);
             if(token.IsCancellationRequested)return;
             map=result;Surface.Width=result.Width*MapRenderer.Tile;Surface.Height=result.Height*MapRenderer.Tile;
-            MapStatus.Text=$"{result.Width} × {result.Height}";DrawMarkers();await RenderVisible();
+            MapStatus.Text=$"{result.Width} × {result.Height} — {result.Description}";DrawMarkers();await RenderVisible();
         }catch(Exception ex){if(!token.IsCancellationRequested)MapStatus.Text=ex.Message;}
     }
     private async Task RenderVisible()
@@ -72,7 +85,9 @@ public partial class MainWindow : Window
         try {
             do {
                 renderAgain=false;var current=map;if(current is null)return;
-                double size=MapRenderer.Chunk*MapRenderer.Tile,scale=Scale.ScaleX;
+                double size=IMapRenderer.Chunk*IMapRenderer.Tile,scale=Scale.ScaleX;
+                int lod=current is SpacemanDmmMap?Math.Clamp((int)Math.Floor(Math.Log2(1/scale)),0,3):0;
+                if(lod!=visibleLod){chunks.Clear();Tiles.Children.Clear();visibleLod=lod;}
                 var x0=Math.Max(0,(int)(Viewport.HorizontalOffset/scale/size)-1);
                 var y0=Math.Max(0,(int)(Viewport.VerticalOffset/scale/size)-1);
                 var x1=Math.Min((current.Width-1)/MapRenderer.Chunk,(int)((Viewport.HorizontalOffset+Viewport.ViewportWidth)/scale/size)+1);
@@ -81,9 +96,9 @@ public partial class MainWindow : Window
                 {Tiles.Children.Remove(chunks[key]);chunks.Remove(key);}
                 for(int y=y0;y<=y1&&!renderAgain;y++)for(int x=x0;x<=x1&&!renderAgain;x++){
                     if(chunks.ContainsKey((x,y)))continue;
-                    var bitmap=await Task.Run(()=>current.Render(x,y));
+                    var bitmap=await Task.Run(()=>current.Render(x,y,lod));
                     if(map!=current){renderAgain=true;break;}
-                    var image=new Image{Source=bitmap,Width=bitmap.PixelWidth,Height=bitmap.PixelHeight,Stretch=Stretch.Fill};
+                    var image=new Image{Source=bitmap,Width=Math.Min(size,current.Width*IMapRenderer.Tile-x*size),Height=Math.Min(size,current.Height*IMapRenderer.Tile-y*size),Stretch=Stretch.Fill};
                     RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.NearestNeighbor);
                     Canvas.SetLeft(image,x*size);Canvas.SetTop(image,y*size);Tiles.Children.Add(image);chunks[(x,y)]=image;
                 }

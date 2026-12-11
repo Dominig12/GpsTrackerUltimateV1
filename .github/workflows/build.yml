@@ -10,5 +10,12 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet run --project tests/TelepadMath.Tests/TelepadMath.Tests.csproj -c Release
       - run: dotnet run --project tests/InterceptorIntegration.Tests/InterceptorIntegration.Tests.csproj -c Release
+      - name: Install pinned SpacemanDMM
+        shell: pwsh
+        run: |
+          $exe = & ./tools/install-spacemandmm.ps1
+          "DMM_TOOLS_PATH=$exe" >> $env:GITHUB_ENV
+      - run: python tests/SpacemanMap.Tests/make-fixture.py "${{ runner.temp }}/spaceman-fixture"
+      - run: dotnet run --project tests/SpacemanMap.Tests/SpacemanMap.Tests.csproj -c Release -- "${{ runner.temp }}/spaceman-fixture"
       - run: dotnet restore GpsTrackerUltimateV1.sln
       - run: dotnet build GpsTrackerUltimateV1.sln -c Release --no-restore

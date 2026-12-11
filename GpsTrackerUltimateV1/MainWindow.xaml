@@ -6,6 +6,8 @@
   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="340"/></Grid.ColumnDefinitions>
   <DockPanel>
    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+    <ComboBox x:Name="Backend" SelectedIndex="0" Width="140"><ComboBoxItem Content="SpacemanDMM"/><ComboBoxItem Content="IKVM legacy"/></ComboBox>
+    <TextBlock Text=" DMM layer:" VerticalAlignment="Center"/><TextBox x:Name="DmmLayer" Text="1" Width="36"/>
     <Button Content="Load DME / DMM" Click="LoadMap" Padding="12,6"/>
     <TextBlock Text="   Map Z:" VerticalAlignment="Center"/><TextBox x:Name="MapZ" Text="5" Width="44" TextChanged="MapZChanged"/>
     <Button Content="−" Click="ZoomOut" Width="34"/><Button Content="+" Click="ZoomIn" Width="34"/>

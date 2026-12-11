@@ -13,13 +13,14 @@ using javax.imageio;
 namespace GpsTrackerUltimateV1;
 
 // All Java renderer access is serialized: its internal caches are not assumed thread safe.
-public sealed class MapRenderer
+public sealed class MapRenderer : IMapRenderer
 {
     public const int Tile=32, Chunk=16;
     private readonly Dmm map;
     private readonly string cache;
     public int Width {get;}
     public int Height {get;}
+    public string Description=>"IKVM legacy";
     private MapRenderer(Dmm map,string cache)
     {
         this.map=map; this.cache=cache;
@@ -43,7 +44,7 @@ public sealed class MapRenderer
         var data=DmmReader.readMap(new java.io.File(dmmPath));
         return new(new Dmm(data as DmmData,dme),Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GpsTrackerUltimate","map-v1",key,Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(dmmPath)))));
     }
-    public BitmapSource Render(int cx,int cy)
+    public BitmapSource Render(int cx,int cy,int lod=0)
     {
         lock(map)
         {
