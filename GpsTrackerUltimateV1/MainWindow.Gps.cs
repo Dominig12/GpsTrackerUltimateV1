@@ -1,0 +1,407 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Net.Http;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using Interceptor.Core;
+using Interceptor.Core.Datasets;
+using Interceptor.Sdk;
+
+namespace GpsTrackerUltimateV1;
+
+public partial class MainWindow
+{
+    private readonly DispatcherTimer gpsTimer = new() { Interval = TimeSpan.FromMilliseconds(50) };
+    private readonly ObservableCollection<SignalChoice> signalRows = new();
+    private CancellationTokenSource? connection;
+    private HttpClient? http;
+    private InterceptorClient? client;
+    private DatasetCacheView<GpsReading>? gps;
+    private StreamIdentity? selectedGpsIdentity;
+    private GpsTrackedTarget? trackedGps;
+    private Point3? lastFollow;
+    private MapMarker[] gpsMarkers = [];
+    private bool gpsDirty;
+    private bool updatingGpsChoices;
+
+    private sealed record GpsSource(StreamIdentity Identity, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private sealed class SignalChoice(string? tag, Point3 position) : INotifyPropertyChanged
+    {
+        public string? Tag { get; } = tag;
+        public Point3 Position { get; private set; } = position;
+        public string Name => string.IsNullOrWhiteSpace(Tag) ? "GPS без метки" : Tag;
+        public string Label => $"{Name}   {Position.X}, {Position.Y} · Z {Position.Z}";
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public void Update(Point3 next)
+        {
+            if (Position == next)
+                return;
+            Position = next;
+            PropertyChanged?.Invoke(this, new(nameof(Position)));
+            PropertyChanged?.Invoke(this, new(nameof(Label)));
+        }
+
+        public override string ToString() => Label;
+    }
+
+    private void InitializeNavigation()
+    {
+        gpsTimer.Tick += (_, _) =>
+        {
+            if (!gpsDirty)
+                return;
+            gpsDirty = false;
+            UpdateGpsChoices();
+            UpdateGpsPresentation();
+        };
+        Signals.ItemsSource = signalRows;
+        gpsTimer.Start();
+        Loaded += (_, _) => RestoreMaps();
+        Closed += (_, _) =>
+        {
+            gpsTimer.Stop();
+            foreach (int z in mapLoads.Keys.ToArray())
+                CancelMapLoad(z);
+            connection?.Cancel();
+            http?.Dispose();
+        };
+    }
+
+    private void Connect(object sender, RoutedEventArgs e)
+    {
+        if (busy)
+            return;
+
+        if (!Uri.TryCreate(Endpoint.Text.Trim(), UriKind.Absolute, out var endpoint) ||
+            endpoint.Scheme is not ("http" or "https"))
+        {
+            ConnectionStatus.Text = "Укажите адрес InterceptorTGUI.";
+            return;
+        }
+
+        if (http is not null && http.BaseAddress != endpoint)
+        {
+            FollowGps.IsChecked = false;
+            selectedGpsIdentity = null;
+        }
+
+        connection?.Cancel();
+        http?.Dispose();
+        client = null;
+        gps = null;
+        telesci = null;
+        gpsDirty = false;
+        Targets.ItemsSource = null;
+        UpdateGpsChoices();
+        UpdateGpsPresentation();
+        InvalidateCalibration("После подключения нужна калибровка.");
+
+        var token = (connection = new CancellationTokenSource()).Token;
+        try
+        {
+            http = new HttpClient(new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                UseProxy = false,
+                UseCookies = false,
+            })
+            {
+                BaseAddress = endpoint,
+                Timeout = Timeout.InfiniteTimeSpan,
+            };
+            var current = client = new(http, ReadKey.Password,
+                string.IsNullOrWhiteSpace(ActionKey.Password) ? null : ActionKey.Password);
+            ConnectionStatus.Text = "Подключение…";
+            _ = Task.Run(() => WatchGps(current, token), token);
+            _ = WatchConsole(current, token);
+            _ = RefreshLoop(current, token);
+        }
+        catch (Exception ex)
+        {
+            ConnectionStatus.Text = ex.Message;
+        }
+    }
+
+    private async Task WatchGps(InterceptorClient current, CancellationToken token)
+    {
+        try
+        {
+            await foreach (var view in current.WatchDatasetCacheAsync(DatasetKeys.Gps, token).ConfigureAwait(false))
+            {
+                if (token.IsCancellationRequested)
+                    return;
+
+                // Cache decoding stays on the worker, while the UI presents the latest view at 20 Hz.
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested)
+                        return;
+                    gps = view;
+                    gpsDirty = view.IsSynchronized;
+                    if (!view.IsSynchronized)
+                    {
+                        ResetTrialGps();
+                        UpdateGpsChoices();
+                        UpdateGpsPresentation();
+                    }
+                }, DispatcherPriority.Background, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested)
+                        return;
+                    gps = null;
+                    gpsDirty = false;
+                    ResetTrialGps();
+                    UpdateGpsChoices();
+                    UpdateGpsPresentation();
+                    ConnectionStatus.Text = ex.Message;
+                });
+        }
+    }
+
+    private void UpdateGpsChoices()
+    {
+        GpsSource[] sources = gps?.IsSynchronized == true
+            ? gps.Records.Select(r => new GpsSource(r.Identity,
+                $"{r.Value.Tag ?? "GPS"} · {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray()
+            : [];
+        selectedGpsIdentity ??= sources.FirstOrDefault()?.Identity;
+
+        updatingGpsChoices = true;
+        try
+        {
+            if (GpsSources.ItemsSource is not GpsSource[] old || !old.SequenceEqual(sources))
+                GpsSources.ItemsSource = sources;
+            if (GpsSources.ItemsSource is GpsSource[] displayed)
+                GpsSources.SelectedItem = displayed.FirstOrDefault(r => r.Identity == selectedGpsIdentity);
+        }
+        finally
+        {
+            updatingGpsChoices = false;
+        }
+
+        ConnectionStatus.Text = gps?.IsSynchronized != true
+            ? "Ожидание данных InterceptorTGUI"
+            : sources.Length == 0 ? "Подключено · GPS не открыт" : $"Подключено · GPS {sources.Length}";
+    }
+
+    private DatasetRecord<GpsReading>? SelectedGps() =>
+        selectedGpsIdentity is not null && gps?.IsSynchronized == true
+            ? gps.Records.FirstOrDefault(x => x.Identity == selectedGpsIdentity)
+            : null;
+
+    private void GpsChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ready || updatingGpsChoices || GpsSources.SelectedItem is not GpsSource selectedSource)
+            return;
+        selectedGpsIdentity = selectedSource.Identity;
+        updatingGpsChoices = true;
+        try
+        {
+            Signals.SelectedItem = null;
+        }
+        finally
+        {
+            updatingGpsChoices = false;
+        }
+
+        trackedGps = null;
+        lastFollow = null;
+        UpdateGpsPresentation();
+    }
+
+    private void UpdateGpsPresentation()
+    {
+        var source = SelectedGps();
+        var reading = source?.Value;
+        var own = reading?.Powered == true ? GpsTrackedTarget.GetPosition(reading.Position) : null;
+        SignalChoice[] signals = reading?.Powered == true
+            ? (reading.Signals ?? [])
+                .Select(s => (s.Tag, Position: GpsTrackedTarget.GetPosition(s.Position)))
+                .Where(s => s.Position.HasValue)
+                .Select(s => new SignalChoice(s.Tag, s.Position!.Value))
+                .OrderBy(s => s.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ToArray()
+            : [];
+
+        if (own is { } ownPosition)
+            IncludeGpsPosition(ownPosition);
+        foreach (var signal in signals)
+            IncludeGpsPosition(signal.Position);
+        UpdateSectorSurface();
+        UpdateSignalRows(signals);
+        var trackedPosition = UpdateFollow(source);
+        var markers = new List<MapMarker>(signals.Length + 1);
+        if (own is { } ownMarker)
+            markers.Add(new(ownMarker, reading?.Tag ?? "GPS",
+                trackedGps?.IsSignal == false && trackedPosition is not null ? MapOverlay.FollowBrush : MapOverlay.SourceBrush));
+        markers.AddRange(signals.Select(s => new MapMarker(s.Position, s.Name,
+            trackedGps?.IsSignal == true && trackedGps.Tag == s.Tag && trackedPosition == s.Position
+                ? MapOverlay.FollowBrush
+                : MapOverlay.SignalBrush)));
+        gpsMarkers = markers.ToArray();
+
+        GpsPosition.Text = own is { } position
+            ? $"{FormatPosition(position)}{(string.IsNullOrWhiteSpace(reading?.Area) ? "" : $" · {reading.Area}")}"
+            : selectedGpsIdentity is null
+                ? "Откройте GPS в игре."
+                : reading is null ? "Выбранный GPS недоступен." : "Нет координат выбранного GPS.";
+        DrawMarkers();
+    }
+
+    private void UpdateSignalRows(SignalChoice[] signals)
+    {
+        string filter = SignalFilter.Text.Trim();
+        if (filter.Length != 0)
+            signals = signals.Where(s => s.Label.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+        // Retain row instances when only coordinates change so keyboard selection stays stable.
+        if (signalRows.Select(s => s.Tag).SequenceEqual(signals.Select(s => s.Tag)) &&
+            signals.Select(s => s.Tag).Distinct().Count() == signals.Length)
+        {
+            for (int i = 0; i < signals.Length; i++)
+                signalRows[i].Update(signals[i].Position);
+            return;
+        }
+
+        if (signalRows.Select(s => (s.Tag, s.Position)).SequenceEqual(signals.Select(s => (s.Tag, s.Position))))
+            return;
+
+        var previous = Signals.SelectedItem as SignalChoice;
+        updatingGpsChoices = true;
+        try
+        {
+            signalRows.Clear();
+            foreach (var signal in signals)
+                signalRows.Add(signal);
+
+            if (previous is not null || trackedGps?.IsSignal == true)
+            {
+                var matching = signals.Where(s => s.Tag == (previous is null ? trackedGps!.Tag : previous.Tag)).ToArray();
+                Signals.SelectedItem = matching.Length == 1
+                    ? matching[0]
+                    : matching.FirstOrDefault(s => s.Position == previous?.Position);
+            }
+        }
+        finally
+        {
+            updatingGpsChoices = false;
+        }
+    }
+
+    private void FilterSignals(object sender, TextChangedEventArgs e)
+    {
+        if (ready)
+            UpdateGpsPresentation();
+    }
+
+    private void FollowChanged(object sender, RoutedEventArgs e)
+    {
+        if (!ready)
+            return;
+
+        trackedGps = null;
+        lastFollow = null;
+        UpdateGpsPresentation();
+    }
+
+    private Point3? UpdateFollow(DatasetRecord<GpsReading>? source)
+    {
+        if (FollowGps.IsChecked != true)
+        {
+            FollowStatus.Text = "";
+            return null;
+        }
+
+        if (trackedGps is null && selectedGpsIdentity is { } identity)
+        {
+            var signal = Signals.SelectedItem as SignalChoice;
+            trackedGps = new(identity, signal is not null, signal?.Tag);
+        }
+
+        var (state, position) = trackedGps?.Locate(source) ?? (GpsTrackingState.SourceUnavailable, null);
+        if (position is { } point)
+        {
+            if (lastFollow != point || Level != point.Z)
+                NavigateTo(point);
+            string label = trackedGps?.IsSignal == true ? trackedGps.Tag! : source?.Value.Tag ?? "GPS";
+            FollowStatus.Text = $"{label} · {FormatPosition(point)}";
+        }
+        else
+        {
+            FollowStatus.Text = state switch
+            {
+                GpsTrackingState.AmbiguousTag => $"Метка «{trackedGps?.Tag}» неоднозначна. Выберите сигнал с уникальной меткой.",
+                GpsTrackingState.MissingTag => "Для сопровождения у GPS должна быть метка.",
+                GpsTrackingState.SignalUnavailable when trackedGps?.IsSignal == true && source?.Value.GlobalRange == false
+                    => $"Сигнал «{trackedGps.Tag}» отсутствует. Для других секторов включите в GPS режим MAXIMUM.",
+                GpsTrackingState.SignalUnavailable when trackedGps?.IsSignal == true
+                    => $"Ожидание сигнала «{trackedGps.Tag}».",
+                GpsTrackingState.SignalUnavailable => "Ожидание координат GPS.",
+                _ => "Ожидание выбранного источника GPS.",
+            };
+        }
+
+        lastFollow = position;
+        return position;
+    }
+
+    private void SignalSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ready || updatingGpsChoices || Signals.SelectedItem is not SignalChoice signal)
+            return;
+        if (FollowGps.IsChecked == true)
+        {
+            trackedGps = null;
+            lastFollow = null;
+            UpdateGpsPresentation();
+        }
+        else
+            NavigateTo(signal.Position);
+    }
+
+    private void ClearSignalSelection(object sender, RoutedEventArgs e)
+    {
+        Signals.SelectedItem = null;
+        trackedGps = null;
+        lastFollow = null;
+        UpdateGpsPresentation();
+    }
+
+    private void CenterGps(object sender, RoutedEventArgs e)
+    {
+        if (FollowGps.IsChecked == true && lastFollow is { } followed)
+            NavigateTo(followed);
+        else if (FollowGps.IsChecked != true && Signals.SelectedItem is SignalChoice signal)
+            NavigateTo(signal.Position);
+        else if (FollowGps.IsChecked != true && SelectedGps()?.Value is { Powered: true } reading &&
+            GpsTrackedTarget.GetPosition(reading.Position) is { } own)
+            NavigateTo(own);
+    }
+
+    private void SetSignalAsTarget(object sender, RoutedEventArgs e)
+    {
+        if (Signals.SelectedItem is not SignalChoice signal)
+            return;
+
+        Select(signal.Position);
+        TelepadTab.IsSelected = true;
+    }
+
+    private static string FormatPosition(Point3 point) => $"{point.X}, {point.Y} · Z {point.Z}";
+}

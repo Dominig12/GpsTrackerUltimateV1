@@ -4,54 +4,125 @@ using System.Windows.Media;
 
 namespace GpsTrackerUltimateV1;
 
-public sealed record MapMarker(Point3 Point,string Label,Brush Color);
+public sealed record MapMarker(Point3 Point, string Label, Brush Color);
 
-// A single WPF visual for the dynamic overlay rather than one UI element
-// and layout tree for every dot and label on every GPS update.
 public sealed class MapOverlay : FrameworkElement
 {
-    private MapMarker[] markers=[];
-    private int width,height,level;
-    private double zoom=1;
+    internal static readonly Brush SignalBrush = FrozenBrush(0x77, 0xDF, 0xC4);
+    internal static readonly Brush SourceBrush = FrozenBrush(0x86, 0xC7, 0xFF);
+    internal static readonly Brush FollowBrush = FrozenBrush(0xF7, 0xD0, 0x76);
+
+    private static readonly Brush TargetBrush = FrozenBrush(0xF4, 0xB1, 0x76);
+    private static readonly Brush LabelBackground = FrozenBrush(0x10, 0x17, 0x20, 0xEC);
+    private static readonly Brush PlanBackground = FrozenBrush(0xF7, 0xD0, 0x76, 0x35);
+    private static readonly Typeface Font = new("Segoe UI");
+
+    private MapMarker[] markers = [];
+    private int width, height, level;
+    private double zoom = 1;
     private Rect visible;
-    private Point3? origin,target;
+    private Point3? origin, target;
     private CalibrationPlan? plan;
-    private static readonly Typeface Font=new("Segoe UI");
-    public void Update(MapMarker[] values,int mapWidth,int mapHeight,int z,double scale,Rect viewport,
-        Point3? pad,Point3? destination,CalibrationPlan? calibration)
+
+    public void Update(MapMarker[] values, int mapWidth, int mapHeight, int z, double scale, Rect viewport,
+        Point3? pad, Point3? destination, CalibrationPlan? calibration)
     {
-        markers=values;width=mapWidth;height=mapHeight;level=z;zoom=Math.Max(scale,0.01);visible=viewport;
-        origin=pad;target=destination;plan=calibration;InvalidateVisual();
+        markers = values;
+        width = mapWidth;
+        height = mapHeight;
+        level = z;
+        zoom = Math.Max(scale, .01);
+        visible = viewport;
+        origin = pad;
+        target = destination;
+        plan = calibration;
+        InvalidateVisual();
     }
+
     protected override void OnRender(DrawingContext dc)
     {
         base.OnRender(dc);
-        if(width<=0||height<=0)return;
-        Point P(Point3 p)=>new((p.X-.5)*32,(height-p.Y+.5)*32);
-        bool OnMap(Point3 p)=>p.Z==level&&p.X>=1&&p.X<=width&&p.Y>=1&&p.Y<=height;
-        double radius=7/zoom;
-        if(plan is {} cp&&cp.Aim.Sector==level){
-            var bounds=new Rect((cp.MinX-1)*32,(height-cp.MaxY)*32,(cp.MaxX-cp.MinX+1)*32,(cp.MaxY-cp.MinY+1)*32);
-            dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(35,251,191,36)),new Pen(Brushes.Gold,2/zoom),bounds);
+        if (width <= 0 || height <= 0)
+            return;
+
+        double unit = 1 / zoom;
+        if (plan is { } trial && trial.Aim.Sector == level)
+        {
+            var bounds = new Rect((trial.MinX - 1) * 32, (height - trial.MaxY) * 32,
+                (trial.MaxX - trial.MinX + 1) * 32, (trial.MaxY - trial.MinY + 1) * 32);
+            dc.DrawRectangle(PlanBackground, new Pen(FollowBrush, unit), bounds);
         }
-        if(origin is {} a&&target is {} b&&OnMap(a)&&OnMap(b))
-            dc.DrawLine(new Pen(Brushes.Orange,1.5/zoom){DashStyle=DashStyles.Dash},P(a),P(b));
-        IEnumerable<MapMarker> DrawOrder(){
-            foreach(var marker in markers)yield return marker;
-            if(origin is {} pad)yield return new(pad,"Telepad",Brushes.DeepSkyBlue);
-            if(target is {} dest)yield return new(dest,"Target",Brushes.Orange);
+
+        if (origin is { } pad && target is { } destination && OnMap(pad) && OnMap(destination))
+        {
+            var guide = new Pen(TargetBrush, unit) { DashStyle = DashStyles.Dash };
+            dc.DrawLine(guide, ToScreen(pad), ToScreen(destination));
         }
-        foreach(var m in DrawOrder()){
-            if(!OnMap(m.Point))continue;
-            var point=P(m.Point);
-            var extent=visible;extent.Inflate(160/zoom,40/zoom);
-            if(!extent.Contains(point))continue;
-            dc.DrawEllipse(m.Color,new Pen(Brushes.Black,1.5/zoom),point,radius,radius);
-            if(zoom<.3&&m.Color==Brushes.Lime)continue;
-            var text=new FormattedText(m.Label,CultureInfo.CurrentUICulture,FlowDirection.LeftToRight,Font,12/zoom,Brushes.White,VisualTreeHelper.GetDpi(this).PixelsPerDip);
-            var at=new Point(point.X+radius+3/zoom,point.Y-text.Height/2);
-            dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(200,12,19,28)),null,new Rect(at.X-2/zoom,at.Y,text.Width+4/zoom,text.Height),2/zoom,2/zoom);
-            dc.DrawText(text,at);
+
+        var extent = visible;
+        extent.Inflate(160 * unit, 38 * unit);
+        var visibleMarkers = new List<(MapMarker Marker, Point At)>();
+        void AddMarker(MapMarker marker)
+        {
+            if (!OnMap(marker.Point))
+                return;
+            var at = ToScreen(marker.Point);
+            if (extent.Contains(at))
+                visibleMarkers.Add((marker, at));
         }
+
+        foreach (var marker in markers.Where(m => m.Color == SignalBrush))
+            AddMarker(marker);
+        foreach (var marker in markers.Where(m => m.Color != SignalBrush))
+            AddMarker(marker);
+        if (origin is { } originPoint)
+            AddMarker(new(originPoint, "Телепад", SourceBrush));
+        if (target is { } targetPoint)
+            AddMarker(new(targetPoint, "Цель", TargetBrush));
+
+        var outline = new Pen(LabelBackground, 2 * unit);
+        foreach (var (marker, at) in visibleMarkers)
+        {
+            double radius = (marker.Color == SignalBrush ? 4 : 6) * unit;
+            dc.DrawEllipse(marker.Color, outline, at, radius, radius);
+            if (marker.Color == FollowBrush || marker.Color == TargetBrush)
+                dc.DrawEllipse(null, new Pen(marker.Color, unit), at, radius + 3 * unit, radius + 3 * unit);
+        }
+
+        var labels = new List<Rect>();
+        var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        for (int i = visibleMarkers.Count - 1; i >= 0; i--)
+        {
+            var (marker, point) = visibleMarkers[i];
+            if (zoom < .3 && marker.Color == SignalBrush)
+                continue;
+
+            var text = new FormattedText(marker.Label, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
+                Font, 12 * unit, Brushes.White, dpi)
+            {
+                MaxTextWidth = 154 * unit,
+                MaxLineCount = 1,
+                Trimming = TextTrimming.CharacterEllipsis
+            };
+            var at = new Point(point.X + 13 * unit, point.Y - text.Height / 2);
+            var box = new Rect(at.X - 4 * unit, at.Y - 1 * unit, text.Width + 8 * unit, text.Height + 2 * unit);
+            if (labels.Any(rect => rect.IntersectsWith(box)))
+                continue;
+            labels.Add(box);
+            dc.DrawRoundedRectangle(LabelBackground, null, box, 4 * unit, 4 * unit);
+            dc.DrawText(text, at);
+        }
+    }
+
+    private Point ToScreen(Point3 point) => new((point.X - .5) * 32, (height - point.Y + .5) * 32);
+
+    private bool OnMap(Point3 point) =>
+        point.Z == level && point.X >= 1 && point.X <= width && point.Y >= 1 && point.Y <= height;
+
+    private static Brush FrozenBrush(byte red, byte green, byte blue, byte alpha = 255)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(alpha, red, green, blue));
+        brush.Freeze();
+        return brush;
     }
 }

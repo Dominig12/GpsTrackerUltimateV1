@@ -1,33 +1,44 @@
-# Station navigation / Telescience
+# GpsTrackerUltimate
 
-Unified WPF prototype based on GpsTrackerUltimateV1 and TelepadGuru. Requires Windows, .NET 10 SDK and InterceptorTGUI.Sdk 1.0.0 from NuGet. Use only on servers permitting this automation.
+Приложение WPF для просмотра карт BYOND, наблюдения за GPS и работы с телепадом BlueMoon Station. Требуются Windows, .NET 10 и SpacemanDMM. Для GPS и теленауки нужен запущенный InterceptorTGUI.
 
-1. Run Interceptor with authorized Gps and Telesci interfaces and actions enabled (see [Interceptor action documentation](https://github.com/Dominig12/InterceptorTGUI/blob/master/docs/ACTIONS.md)).
-2. Open GPS and console normally in BYOND. Enter local endpoint, ReadKey and optional ActionKey. Select source and refresh/select console.
-3. Load local DME and DMM, enter the actual live sector Z (not the DMM local layer). Current renderer supports a single DMM layer. Right mouse drag pans; wheel zooms; left click selects target.
-4. Enter physical telepad origin (not computer position). Load the actual origin sector. Click Plan one calibration jump: it designs an experiment offline with distinct predicted landing tiles for every calibration offset and no map-edge clamping. Inspect the entire predicted landing area for safety, perform the recommended jump manually, then enter the observed GPS landing as bearing elevation power X Y Z. One planned jump suffices under the model. The inverse uses atan2 and square-root bounds derived from tile rounding; optional extra observations resolve ambiguity in unplanned jumps. No automatic calibration jumps are performed. Map dimensions must match live world bounds. Recalibrate manually after crystal recalibration or changing pad/round. Model follows BlueMoon at commit 78b58d2452bda1a3f1f002d8f272578fdc7271f7 (no elevation offset).
-5. Preview exact integer control solution, then Send or Receive. No action is issued by map click alone. Each parameter is reconciled with console state before proceeding; final dispatched status is not proof of game success.
+## Карта и GPS
 
-Map rendering uses the existing IKVM DME/DMM parser, serialized background region drawing, viewport chunk eviction and a local disk PNG cache keyed by source file metadata. Clear %LOCALAPPDATA%/GpsTrackerUltimate/map-v1 to force regeneration. Map layer orientation and renderer output need validation against known in-game coordinates. No hidden game state is fetched. No keys are persisted.
+1. Установите рендерер командой `pwsh -File tools/install-spacemandmm.ps1`. Скрипт проверяет контрольную сумму закреплённой версии. Можно также указать путь к `dmm-tools.exe` в переменной `DMM_TOOLS_PATH` или выбрать программу в диалоге при добавлении карты.
+2. Откройте **Карты → Выбрать DME…** и укажите проект BYOND. Затем выберите нужный Z в списке секторов и назначьте ему DMM через **Карты → Назначить DMM…**. Слой DMM указывается в том же меню. Например, слой 1 отдельного файла может соответствовать игровому Z 5. Карта загружается во время работы приложения. Нумерация секторов начинается с Z 1. В начальном списке доступны 15 дополнительных пустых секторов. Другие номера Z можно добавить через **Карты → Добавить сектор**.
+3. Откройте GPS в BYOND, затем настройте адрес и ключ чтения через кнопку **InterceptorTGUI**. Выберите приёмник и сигнал из его списка. **На карте** центрирует выбранный сигнал, а **Следить** продолжает наблюдение при смене игрового Z. Для удалённого сигнала задайте ему уникальную метку и включите в приёмнике дальность **MAXIMUM**.
+4. Колесо меняет масштаб относительно курсора, правая кнопка с перетаскиванием сдвигает карту, а правый щелчок открывает сведения о клетке. При наведении на клетку отображаются X, Y и Z. Шаг координатной сетки меняется с масштабом. Её можно скрыть кнопкой с решёткой рядом с **Вписать**. В секторах без DMM GPS продолжают двигаться по сетке. Начальная область составляет 255×255 клеток и расширяется при получении координат за её пределами. Левый щелчок выбирает цель телепортации. Также можно выбрать сигнал в списке и нажать **Выбрать сигнал как цель**.
 
-Build: dotnet build GpsTrackerUltimateV1.sln -c Release. Windows CI verifies build after NuGet publication. Live BYOND action and visual validation remain required.
+### Конфиг секторов
 
-Live integration: console discovery refreshes every two seconds; GPS and console datasets reconnect via the SDK. Stand on the physical pad and explicitly use current GPS as origin, plan a jump, perform it manually, and use current GPS as landing after the GPS update. Check that the selected GPS is the one you carried. Console dispatch and observed server messages are reported separately; never automatically retry teleports. Identical repeated console messages may leave the outcome unconfirmed.
+`%LOCALAPPDATA%/GpsTrackerUltimate/maps.json` хранит общий DME, список секторов и назначенные DMM. Для пустого сектора достаточно номера в `Sectors`. `RendererPath` можно задать при нестандартной установке SpacemanDMM. Относительные пути читаются от папки конфига. После ручной правки нажмите **Карты → Перечитать конфиг**. Старый список назначений читается автоматически. Ключи подключения в конфиг не записываются.
 
-CI includes a contract test against the published SDK using simulated HTTP/SSE responses: GPS baseline/update/disconnect, console feed, ordered setting confirmation, send/receive, stale state rejection, no retry after rejection. It does not replace a live BYOND test. The command workflow is shared with the WPF app.
+```json
+{
+  "ProjectDme": "C:/BYOND/my-project/game.dme",
+  "Sectors": [1, 2, 3, 4, 5],
+  "Assignments": [
+    { "Z": 5, "Dmm": "C:/BYOND/my-project/maps/station.dmm", "Layer": 1 }
+  ]
+}
+```
 
-## Native map renderer (SpacemanDMM)
+## Теленаука
 
-Install once with `pwsh -File tools/install-spacemandmm.ps1`. The script downloads the official suite-1.12 Windows CLI, checks its pinned SHA-256, and installs it under LocalAppData. Alternatively set DMM_TOOLS_PATH to an absolute executable path or select the executable in the app. SpacemanDMM is the default renderer; IKVM remains selectable for comparison. No Java objects are constructed by the native backend.
+1. В InterceptorTGUI для этой интеграции должны быть разрешены интерфейсы `Gps` и `Telesci`. Для записи и управления телепадом также нужны включённые действия и ключ действий. Откройте консоль связанного телепада в BYOND и выберите её во вкладке **Теленаука**. [Документация действий InterceptorTGUI](https://github.com/Dominig12/InterceptorTGUI/blob/master/docs/ACTIONS.md).
+2. Разверните **Калибровка** и введите координаты физического телепада. Если выбрали свой приёмник и стоите на площадке, можно взять его координаты кнопкой.
+3. Откройте карту сектора приземления и рассчитайте параметры пробы. Приложение покажет диапазон возможных координат. Проверьте этот участок перед прыжком. Кнопка **Записать параметры пробы** выставляет азимут, угол, мощность и Z в консоли. Выполните пробный прыжок в игре, затем возьмите точку приземления с того же приёмника GPS, который был на телепаде перед прыжком, или введите наблюдение вручную. Нажмите **Вычислить поправки**. Если наблюдения неоднозначны, можно добавить ещё одно.
+4. Выберите клетку карты или введите X Y Z. При наличии точного решения **Записать в консоль** выставит найденные параметры. **Отправить** и **Принять** выставляют параметры и подают соответствующую команду телепаду. Статус показывает, что сообщил InterceptorTGUI и какой результат вернула консоль, когда её ответ удаётся связать с командой.
 
-Select a DME, a DMM and its 1-based local DMM layer. Map Z is the **live** BYOND level assigned by the user; it is not automatically inferred from the file's layer. The native CLI loads the object tree, resolves inherited icons and applies configured render passes; random spawner rendering is disabled. The entire selected layer is composed once (avoids cut-off sprites at chunk borders), then sliced into 16×16 tile chunks and four LODs (32/16/8/4 px per tile). The full PNG is removed after slicing. Only visible chunks are decoded by the viewer. Cache publication is atomic; the key includes executable content, source file metadata, DME/DMM paths and local layer. Source changes during generation invalidate the output. The 160 MP cold-render limit guards against excessive memory. The disk cache has no quota yet. This is static map rendering, not live dynamic appearance; parser warnings are recorded in render.log. Initial source scanning and cold-render latency depend on the project.
+Расчёт использует целые параметры консоли BlueMoon. Для калибровки по наблюдениям размеры карты должны совпадать с игровыми границами сектора. Повторите калибровку после перенастройки кристаллов или смены телепада.
 
-The native binary remains a separate executable, installed from upstream rather than bundled; upstream is GPL-3.0 (https://github.com/SpaceManiac/SpacemanDMM/tree/suite-1.12). CI downloads the pinned version and renders a generated two-layer fixture with inherited DMI states, chunk edges, orientation, LOD and cache invalidation. Full BlueMoon visual/performance comparison is not yet established.
+## Рендеринг и сборка
 
-## Live navigation UX
+SpacemanDMM загружает дерево объектов из DME и рендерит выбранный слой DMM. Прозрачные и пустые клетки показывают фоновый тайл космоса из проекта, а при его отсутствии используется встроенный тайл. Слой разбивается на чанки 16×16 клеток с четырьмя уровнями детализации. Для просмотра декодируются чанки около видимой области. Журнал первого рендера и кэш хранятся в `%LOCALAPPDATA%/GpsTrackerUltimate/spaceman-layer-v2`. Карта показывает статическое содержимое DMM и метки GPS из ленты InterceptorTGUI.
 
-Assign maps to live Z values by selecting Map Z before loading DME/DMM. Prepared sectors stay available for the session; switch through the Z selector, or select a signal in a prepared sector. GPS can be centered or followed; right-drag disables following. Wheel zoom anchors at the cursor. Target controls stay pinned and aim preview refreshes automatically after target/calibration/power changes. A single overlay draws markers at screen-relative sizes, the pad, target vector and calibration region. GPS feed decoding is off the UI thread and presentation coalesces at 20 Hz (does not change source update frequency). The map retains existing visible tiles while changing LOD, loads center-first batches of eight and keeps decoded tiles in a 96 MiB weighted LRU (visible images have their own references). Initial map generation still occurs in background and does not guarantee frame timing; live performance profiling is required.
+```powershell
+dotnet build GpsTrackerUltimateV1.sln -c Release
+dotnet run --project GpsTrackerUltimateV1 -c Release
+```
 
-Map assignments (source paths, renderer, local layer and live Z, not credentials) persist in LocalAppData/GpsTrackerUltimate/maps.json. Sectors are loaded on demand, and the default live sector is restored on startup. Forget removes the assignment, not the disk images. Filter GPS signals by tag or coordinates; optionally disable the extra confirmation dialog while retaining explicit Send/Receive and server checks.
-
-Mouse wheel anchors to the actual scroll content presenter and compensates after WPF layout has updated the extent. Right-click without dragging opens a native WPF context menu showing static DMM atoms grouped by type, full type paths and map overrides, plus GPS at the tile. Right-drag still pans. Names are map overrides or readable type-path suffixes, not resolved DM display names; runtime objects are not available through GPS. The tile index is built once on background load; it does not reparse on click.
+Windows CI проверяет математику телепада, сценарии InterceptorTGUI, навигацию и рендеринг тестового DMM. Тесты интеграции используют тестовые данные вместо игровой сессии.

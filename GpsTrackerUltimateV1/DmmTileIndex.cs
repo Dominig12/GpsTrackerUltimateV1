@@ -37,7 +37,10 @@ public sealed class DmmTileIndex
         using var reader=new StreamReader(path,Encoding.UTF8,true);
         return Parse(reader.ReadToEnd(),layer,ct);
     }
-    public static DmmTileIndex Parse(string source,int layer,CancellationToken ct=default)
+    public static DmmTileIndex Parse(string source,int layer,CancellationToken ct=default) =>
+        Parse(source, layer, ct, null);
+
+    private static DmmTileIndex Parse(string source,int layer,CancellationToken ct,Dictionary<string,string>? rawDefinitions)
     {
         if(layer<1)throw new ArgumentOutOfRangeException(nameof(layer));
         var cursor=new Cursor(source);
@@ -54,6 +57,7 @@ public sealed class DmmTileIndex
                 if(keyLength==0)keyLength=key.Length;
                 if(keyLength==0||key.Length!=keyLength)throw new InvalidDataException("Inconsistent DMM dictionary key length.");
                 cursor.Expect('=');var body=cursor.Group('(',')');
+                rawDefinitions?.Add(key, body);
                 var atoms=SplitAtoms(body).Select(atom=>{
                     int brace=atom.IndexOf('{');
                     return brace<0?new TileAtom(atom.Trim(),""):new TileAtom(atom[..brace].Trim(),atom[(brace+1)..].Trim().TrimEnd('}').Trim());
@@ -93,6 +97,61 @@ public sealed class DmmTileIndex
         }
         return new(defs,grid,width,height);
     }
+
+    // dmm-tools only accepts rectangular maps with a key at each position.
+    // Give it a dense copy of the requested layer, retaining the original atom expressions.
+    internal static (int Width, int Height) WriteDenseLayer(string path, string destination, int layer, CancellationToken ct)
+    {
+        var definitions = new Dictionary<string, string>(StringComparer.Ordinal);
+        var index = Parse(File.ReadAllText(path), layer, ct, definitions);
+        const string alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        int keyLength = definitions.Keys.First().Length;
+        var positions = new int[keyLength];
+        string prefix = "";
+        string empty;
+        while (true)
+        {
+            empty = new string(Array.ConvertAll(positions, position => alphabet[position]));
+            if (!definitions.ContainsKey(empty)) break;
+            int digit = positions.Length - 1;
+            while (digit >= 0 && ++positions[digit] == alphabet.Length)
+            {
+                positions[digit--] = 0;
+            }
+            if (digit >= 0) continue;
+
+            prefix = "a";
+            empty = new string('b', keyLength + 1);
+            break;
+        }
+
+        using var writer = new StreamWriter(destination);
+        foreach (var (key, body) in definitions)
+            writer.WriteLine($"\"{prefix}{key}\" = ({body})");
+
+        writer.WriteLine($"\"{empty}\" = (/turf{{icon = null}},/area)");
+        writer.WriteLine("(1,1,1) = {\"");
+        for (int row = 0; row < index.Height; row++)
+        {
+            ct.ThrowIfCancellationRequested();
+            for (int x = 0; x < index.Width; x++)
+            {
+                if (index.grid[row * index.Width + x] is { } key)
+                {
+                    writer.Write(prefix);
+                    writer.Write(key);
+                }
+                else
+                {
+                    writer.Write(empty);
+                }
+            }
+            writer.WriteLine();
+        }
+        writer.WriteLine("\"}");
+        return (index.Width, index.Height);
+    }
+
     private static IEnumerable<string> SplitAtoms(string value)
     {
         int start=0,depth=0;char quote='\0';bool escape=false;

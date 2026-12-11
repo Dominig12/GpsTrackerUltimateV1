@@ -14,6 +14,13 @@ Check(TelepadMath.Solve(origin,new(100,100,1),offset,TelepadMath.Powers)==null,"
 Check(TelepadMath.Solve(origin,landing,offset,Array.Empty<int>())==null,"no power");
 Check(TelepadMath.Predict(origin,new(0,45,10,5),new(0,0))==new Point3(120,130,5),"north");
 Check(TelepadMath.Predict(origin,new(90,45,10,5),new(0,0))==new Point3(130,120,5),"east");
+// Verified against DreamDaemon 516: the server lands on Y98 with this half-tile trajectory.
+var halfTile=new Aim(240,15,30,6);
+var halfTileLanding=new Point3(81,98,6);
+Check(TelepadMath.Predict(origin,halfTile,new(0,0))==halfTileLanding,"BYOND half-tile rounding");
+var crossSector=TelepadMath.Solve(origin,halfTileLanding,new(0,0),new[]{30});
+Check(crossSector is {} crossAim&&TelepadMath.Predict(origin,crossAim,new(0,0))==halfTileLanding,"exact cross-sector landing");
+Check(TelepadMath.PlanCalibration(new(120,120,4),255,255,TelepadMath.Powers,6)?.Aim.Sector==6,"trial in sector different from pad");
 foreach(var pad in new[]{origin,new Point3(15,20,5),new Point3(240,240,5)})
 {
     var plan=TelepadMath.PlanCalibration(pad,255,255,TelepadMath.Powers);
@@ -31,4 +38,5 @@ foreach(var pad in new[]{origin,new Point3(15,20,5),new Point3(240,240,5)})
 Check(TelepadMath.PlanCalibration(origin,255,255,new[]{5}) is null,"insufficient information");
 var ambiguousLanding=TelepadMath.Predict(origin,new(0,45,10,5),new(0,0));
 Check(TelepadMath.Fit(origin,new[]{new Jump(0,45,10,ambiguousLanding)}).Length>1,"short jump ambiguity");
+Check(TelepadMath.Fit(origin,new[]{new Jump(0,90,30,origin)}).Length==105,"stationary trial leaves calibration ambiguous");
 Console.WriteLine("Telepad math checks passed.");

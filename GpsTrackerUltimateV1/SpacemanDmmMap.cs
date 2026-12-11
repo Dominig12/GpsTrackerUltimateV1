@@ -14,7 +14,7 @@ namespace GpsTrackerUltimateV1;
 public sealed class SpacemanDmmMap : IMapRenderer
 {
     private const int Tile=IMapRenderer.Tile,Chunk=IMapRenderer.Chunk;
-    private const string FormatVersion="spaceman-layer-v1";
+    private const string FormatVersion="spaceman-layer-v2";
     private readonly string cache;
     public int Width {get;}
     public int Height {get;}
@@ -83,7 +83,7 @@ public sealed class SpacemanDmmMap : IMapRenderer
             if(m is null||m.Layer!=layer||m.Width<=0||m.Height<=0)return null;
             for(int y=0;y<(m.Height+Chunk-1)/Chunk;y++)
                 for(int x=0;x<(m.Width+Chunk-1)/Chunk;x++)
-                    for(int lod=0;lod<4;lod++)if(!File.Exists(ChunkPath(dir,x,y,lod)))return null;
+                    for(int lod=0;lod<=IMapRenderer.MaxLod;lod++)if(!File.Exists(ChunkPath(dir,x,y,lod)))return null;
             return m;
         }catch(IOException){return null;}catch(JsonException){return null;}
     }
@@ -100,24 +100,39 @@ public sealed class SpacemanDmmMap : IMapRenderer
         string staging=Path.Combine(cacheRoot,key+"."+Guid.NewGuid().ToString("N")+".tmp");
         Directory.CreateDirectory(staging);
         try{
-            var info=await Run(exe,root,["map-info","--json",dmm],ct);
-            using var json=JsonDocument.Parse(info.Out);
-            var dimensions=json.RootElement.EnumerateObject().Single().Value.GetProperty("size").EnumerateArray().Select(x=>x.GetInt32()).ToArray();
-            if(dimensions.Length!=3||dimensions.Any(x=>x<1)||layer>dimensions[2])
-                throw new InvalidDataException("DMM layer outside map dimensions.");
-            int width=dimensions[0],height=dimensions[1];
+            int width, height, renderLayer = layer;
+            string inputPath = dmm;
+            try
+            {
+                var info = await Run(exe, root, ["map-info", "--json", dmm], ct);
+                using var json = JsonDocument.Parse(info.Out);
+                var dimensions = json.RootElement.EnumerateObject().Single().Value.GetProperty("size").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+                if (dimensions.Length != 3 || dimensions.Any(x => x < 1) || layer > dimensions[2])
+                    throw new InvalidDataException("DMM layer outside map dimensions.");
+                (width, height) = (dimensions[0], dimensions[1]);
+            }
+            catch (IOException ex) when (ex.Message.Contains("no value for tile (", StringComparison.Ordinal))
+            {
+                inputPath = Path.Combine(staging, "dense-layer.dmm");
+                (width, height) = DmmTileIndex.WriteDenseLayer(dmm, inputPath, layer, ct);
+                renderLayer = 1;
+            }
             // Avoid an unbounded allocation from an unexpectedly large map.
             if((long)width*height*Tile*Tile>160_000_000)
                 throw new InvalidDataException("Layer exceeds the 160 megapixel safety limit.");
+            // Leaving base space transparent lets the backdrop show through without covering map sprites.
             var rendered=await Run(exe,root,["-e",dme,"--jobs","1","minimap","-o",staging,
-                "--min",$"1,1,{layer}","--max",$"{width},{height},{layer}","--disable","random",dmm],ct);
+                "--min",$"1,1,{renderLayer}","--max",$"{width},{height},{renderLayer}",
+                "--enable","hide-space","--disable","random",inputPath],ct);
+            if (inputPath != dmm) File.Delete(inputPath);
             bool warning=(rendered.Out+"\n"+rendered.Err).Contains("parsing errors",StringComparison.OrdinalIgnoreCase);
             File.WriteAllText(Path.Combine(staging,"render.log"),rendered.Out+"\n"+rendered.Err);
-            string imagePath=Path.Combine(staging,$"{Path.GetFileNameWithoutExtension(dmm)}-{layer}.png");
+            string imagePath=Path.Combine(staging,$"{Path.GetFileNameWithoutExtension(inputPath)}-{renderLayer}.png");
             var image=ReadBitmap(imagePath);
             if(image.PixelWidth!=width*Tile||image.PixelHeight!=height*Tile)
                 throw new InvalidDataException("Unexpected dmm-tools output dimensions.");
-            for(int lod=0;lod<4;lod++)Directory.CreateDirectory(Path.Combine(staging,$"lod{lod}"));
+            var backdrop = new SpaceBackdrop(root);
+            for(int lod=0;lod<=IMapRenderer.MaxLod;lod++)Directory.CreateDirectory(Path.Combine(staging,$"lod{lod}"));
             for(int y=0;y<(height+Chunk-1)/Chunk;y++)
                 for(int x=0;x<(width+Chunk-1)/Chunk;x++)
                 {
@@ -125,8 +140,9 @@ public sealed class SpacemanDmmMap : IMapRenderer
                     int left=x*Chunk*Tile,top=y*Chunk*Tile;
                     var cropped=new CroppedBitmap(image,new Int32Rect(left,top,
                         Math.Min(Chunk*Tile,image.PixelWidth-left),Math.Min(Chunk*Tile,image.PixelHeight-top)));
-                    for(int lod=0;lod<4;lod++){
-                        BitmapSource bitmap=lod==0?cropped:new TransformedBitmap(cropped,new ScaleTransform(1.0/(1<<lod),1.0/(1<<lod)));
+                    var composed = backdrop.Fill(cropped);
+                    for(int lod=0;lod<=IMapRenderer.MaxLod;lod++){
+                        BitmapSource bitmap=lod==0?composed:new TransformedBitmap(composed,new ScaleTransform(1.0/(1<<lod),1.0/(1<<lod)));
                         using var fs=File.Create(ChunkPath(staging,x,y,lod));
                         var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(bitmap));enc.Save(fs);
                     }
@@ -155,6 +171,6 @@ public sealed class SpacemanDmmMap : IMapRenderer
     {
         if(cx<0||cy<0||cx>=(Width+Chunk-1)/Chunk||cy>=(Height+Chunk-1)/Chunk)
             throw new ArgumentOutOfRangeException(nameof(cx));
-        return ReadBitmap(ChunkPath(cache,cx,cy,Math.Clamp(lod,0,3)));
+        return ReadBitmap(ChunkPath(cache,cx,cy,Math.Clamp(lod,0,IMapRenderer.MaxLod)));
     }
 }

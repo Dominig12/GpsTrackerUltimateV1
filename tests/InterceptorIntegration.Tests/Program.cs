@@ -16,10 +16,30 @@ var client=new InterceptorClient(http,"read","action");
 using var ct=new CancellationTokenSource(TimeSpan.FromSeconds(30));
 await using(var feed=client.WatchDatasetCacheAsync(DatasetKeys.Gps,ct.Token).GetAsyncEnumerator())
 {
+    var followed = new GpsTrackedTarget(id, isSignal: true, "BEACON");
+    var own = new GpsTrackedTarget(id, isSignal: false, null);
     Check(await feed.MoveNextAsync()&&!feed.Current.IsSynchronized,"baseline hidden");
     Check(await feed.MoveNextAsync()&&feed.Current.IsSynchronized&&feed.Current.Records.Single().Value.Position==new Coordinates(120,120,5),"GPS baseline");
+    Check(followed.Locate(feed.Current.Records.Single()).Position == new Point3(120, 121, 5), "remote GPS selected by unique tag");
     Check(await feed.MoveNextAsync()&&feed.Current.Records.Single().Value.Position==new Coordinates(166,169,5),"GPS live update");
+    var moved = feed.Current.Records.Single();
+    Check(own.Locate(moved).Position == new Point3(166, 169, 5), "source GPS follows its own coordinates");
+    Check(followed.Locate(moved).Position == new Point3(167, 168, 9), "remote GPS follows across live Z sectors");
     Check(await feed.MoveNextAsync()&&!feed.Current.IsSynchronized&&feed.Current.Records.Count==0,"GPS disconnect clears state");
+    Check(followed.Locate(null).State == GpsTrackingState.SourceUnavailable, "following waits through feed disconnect");
+    Check(followed.Locate(moved with { Identity = id with { StreamId = "other" } }).Position is null,
+        "following does not jump to another GPS stream");
+    Check(followed.Locate(moved with { Value = moved.Value with { Signals = [] } }).State == GpsTrackingState.SignalUnavailable,
+        "following waits through a missing beacon");
+    Check(followed.Locate(moved).Position == new Point3(167, 168, 9), "following resumes when its beacon is visible again");
+    Check(followed.Locate(moved with
+    {
+        Value = moved.Value with
+        {
+            Signals = [new("BEACON", new(167, 168, 9), null), new("BEACON", new(40, 100, 8), null)],
+        },
+    }).State == GpsTrackingState.AmbiguousTag, "GPS tag collisions stop automatic following");
+    Check(followed.Locate(moved).State == GpsTrackingState.AmbiguousTag, "tag collisions require an explicit reselection");
 }
 await using(var feed=client.WatchDatasetCacheAsync(DatasetKeys.Telescience,ct.Token).GetAsyncEnumerator())
 {
@@ -37,6 +57,14 @@ await workflow.ConfigureAsync(aim,ct.Token);
 Check(handler.Posts.Count==5,"already confirmed parameters not resent");
 receipt=await workflow.DispatchAsync(aim,false,ct.Token);
 Check(receipt.State=="dispatched"&&handler.Posts.Last()=="receive","receive dispatch");
+handler.Reading=handler.Reading with{Crystals=0};
+try{await workflow.DispatchAsync(aim,true,ct.Token);throw new Exception("Teleport without crystals accepted");}
+catch(InvalidOperationException){}
+Check(handler.Posts.Count==6,"missing crystals prevent teleport");
+handler.Reading=handler.Reading with{Crystals=8};
+try{await workflow.ConfigureAsync(aim with{Bearing=0,Power=50},ct.Token);throw new Exception("Unavailable power accepted");}
+catch(InvalidOperationException){}
+Check(handler.Posts.Count==6,"unavailable power prevents partial settings writes");
 handler.Reading=handler.Reading with{Sector=5};
 try{await workflow.DispatchAsync(aim,true,ct.Token);throw new Exception("Stale settings accepted");}
 catch(InvalidOperationException){}
@@ -61,9 +89,13 @@ sealed class Fixture(StreamIdentity id):HttpMessageHandler
         string path=req.RequestUri!.AbsolutePath;
         if(path=="/api/v1/datasets/navigation/gps/feed"){
             if(req.Headers.Authorization?.Parameter!="read")throw new Exception("GPS read key");
-            var gps=new GpsReading("test","lab",new(120,120,5),true,true,true,[]);
+            var gps=new GpsReading("test","lab",new(120,120,5),true,true,true,[new("BEACON",new(120,121,5),null)]);
             var record=new DatasetRecord<GpsReading>("navigation","gps",1,id,1,1,DateTimeOffset.UtcNow,gps);
-            return Sse<DatasetFeedFrame<GpsReading>>(new("reset",1),new("snapshot",1,record),new("ready",1),new("upsert",2,record with{Revision=2,Value=gps with{Position=new(166,169,5)}}));
+            return Sse<DatasetFeedFrame<GpsReading>>(new("reset",1),new("snapshot",1,record),new("ready",1),
+                new("upsert",2,record with{Revision=2,Value=gps with
+                {
+                    Position=new(166,169,5),Signals=[new("BEACON",new(167,168,9),null)],
+                }}));
         }
         if(path=="/api/v1/datasets/research/telescience/feed"){
             if(req.Headers.Authorization?.Parameter!="read")throw new Exception("console read key");
