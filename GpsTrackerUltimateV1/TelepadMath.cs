@@ -34,8 +34,9 @@ public static class TelepadMath
         {
             double nominal=Math.Atan2(destination.X-origin.X,destination.Y-origin.Y)*180/Math.PI-offset.BearingOffset;
             // Exhaustive bearings also cover near-origin ambiguity.
+            var bearings=Enumerable.Range(0,360).OrderBy(b=>Math.Abs(Math.IEEERemainder(b-nominal,360))).ToArray();
             foreach(int elevation in Enumerable.Range(1,90))
-                foreach(int bearing in Enumerable.Range(0,360).OrderBy(b=>Math.Abs(Math.IEEERemainder(b-nominal,360))))
+                foreach(int bearing in bearings)
                 {
                     Aim aim=new(bearing,elevation,power,destination.Z);
                     if(Predict(origin,aim,offset)==destination) return aim;

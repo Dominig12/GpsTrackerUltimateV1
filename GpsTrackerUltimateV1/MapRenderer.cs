@@ -1,4 +1,5 @@
 using System.IO;
+using io.github.spair.byond.dme;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Media.Imaging;
@@ -60,7 +61,9 @@ public sealed class MapRenderer
             ImageIO.write(image,"png",buffer);
             byte[] bytes=buffer.toByteArray();
             var result=Decode(bytes);
-            System.IO.File.WriteAllBytes(path,bytes);
+            var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try { System.IO.File.WriteAllBytes(temp,bytes);System.IO.File.Move(temp,path,true); }
+            finally { if(System.IO.File.Exists(temp))System.IO.File.Delete(temp); }
             return result;
         }
     }

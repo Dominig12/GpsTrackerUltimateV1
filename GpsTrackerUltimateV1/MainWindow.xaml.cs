@@ -34,7 +34,7 @@ public partial class MainWindow : Window
         if(v.Length!=3||v.Any(x=>x<1))throw new FormatException("Expected positive X Y Z.");
         return new(v[0],v[1],v[2]);
     }
-    private int Level=>int.TryParse(MapZ.Text,out int z)?z:-1;
+    private int Level=>int.TryParse(MapZ?.Text,out int z)?z:-1;
     private async void LoadMap(object sender,RoutedEventArgs e)
     {
         var dme=new OpenFileDialog{Filter="BYOND project|*.dme"};if(dme.ShowDialog()!=true)return;
@@ -100,7 +100,7 @@ public partial class MainWindow : Window
             var text=new TextBlock{Text=label,Foreground=Brushes.White,Background=Brushes.Black,FontSize=22};
             Canvas.SetLeft(text,x+12);Canvas.SetTop(text,y-12);Markers.Children.Add(text);
         }
-        if(GpsSources.SelectedItem is Source<GpsReading> source){
+        if(GpsSources?.SelectedItem is Source<GpsReading> source){
             var value=source.Record.Value;
             if(value.Powered==true&&value.Position is {} own)Mark(new(own.X,own.Y,own.Z),value.Tag??"GPS",Brushes.Cyan);
             if(value.Powered==true)foreach(var signal in value.Signals??[])if(signal.Position is {} pos)Mark(new(pos.X,pos.Y,pos.Z),signal.Tag??"GPS",Brushes.Lime);
@@ -124,7 +124,7 @@ public partial class MainWindow : Window
         try{await foreach(var view in current.WatchDatasetCacheAsync(DatasetKeys.Gps,ct)){
             if(ct.IsCancellationRequested)return;gps=view;
             var previous=(GpsSources.SelectedItem as Source<GpsReading>)?.Record.Identity;
-            var records=view.IsSynchronized?view.Records.Select(r=>new Source<GpsReading>(r,$"{r.Value.Tag} / {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray():[];
+            Source<GpsReading>[] records=view.IsSynchronized?view.Records.Select(r=>new Source<GpsReading>(r,$"{r.Value.Tag} / {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray():[];
             GpsSources.ItemsSource=records;GpsSources.SelectedItem=records.FirstOrDefault(x=>x.Record.Identity==previous)??records.FirstOrDefault();
             ConnectionStatus.Text=view.IsSynchronized?"GPS synchronized":"GPS disconnected / synchronizing";DrawMarkers();
         }}catch(Exception ex){if(!ct.IsCancellationRequested){gps=null;GpsSources.ItemsSource=null;ConnectionStatus.Text=ex.Message;DrawMarkers();}}
@@ -135,7 +135,7 @@ public partial class MainWindow : Window
             if(ct.IsCancellationRequested)return;telesci=view;
             var data=CurrentReading();
             ConsoleStatus.Text=data is null?"Console unavailable":$"Bearing {data.BearingDegrees}; elevation {data.ElevationDegrees}; Z {data.Sector}; "+string.Join(" ",data.Messages??[]);
-            if(data?.Messages?.Any(m=>m?.Contains("Calibration required.",StringComparison.OrdinalIgnoreCase)==true||m?.Contains("Calibration successful.",StringComparison.OrdinalIgnoreCase)==true)==true){calibration=null;CalibrationStatus.Text="Calibration invalidated by console.";}
+            if(!view.IsSynchronized || data is null || data.Messages?.Any(m=>m?.Contains("Calibration required.",StringComparison.OrdinalIgnoreCase)==true||m?.Contains("Calibration successful.",StringComparison.OrdinalIgnoreCase)==true)==true){calibration=null;CalibrationStatus.Text="Calibration invalidated by console state.";}
         }}catch(Exception ex){if(!ct.IsCancellationRequested){telesci=null;ConsoleStatus.Text=ex.Message;}}
     }
     private TelescienceReading? CurrentReading()
@@ -165,6 +165,7 @@ public partial class MainWindow : Window
     {
         calibration=null;
         try{
+            if(CurrentReading()?.TelepadLinked!=true)throw new InvalidOperationException("Select a synchronized linked console first.");
             var origin=Parse(Origin.Text);
             var jumps=Jumps.Text.Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries).Select(line=>{
                 var v=line.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
@@ -199,6 +200,7 @@ public partial class MainWindow : Window
             var target=(Targets.SelectedItem as ConsoleChoice)?.Target??throw new InvalidOperationException("Select a console.");
             var ct=connection!.Token;var origin=Origin.Text;var destination=Destination.Text;var offset=calibration;
             var aim=await Calculate();
+            if(MessageBox.Show(this,$"{(send?"Send to":"Receive from")} {destination}?\\nBearing {aim.Bearing}, elevation {aim.Elevation}, power {aim.Power}.","Confirm teleport",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
             void Verify(){
                 ct.ThrowIfCancellationRequested();
                 if((Targets.SelectedItem as ConsoleChoice)?.Target!=target||Origin.Text!=origin||Destination.Text!=destination||calibration!=offset||CurrentReading()?.TelepadLinked!=true)
