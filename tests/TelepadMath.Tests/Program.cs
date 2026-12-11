@@ -21,6 +21,19 @@ Check(TelepadMath.Predict(origin,halfTile,new(0,0))==halfTileLanding,"BYOND half
 var crossSector=TelepadMath.Solve(origin,halfTileLanding,new(0,0),new[]{30});
 Check(crossSector is {} crossAim&&TelepadMath.Predict(origin,crossAim,new(0,0))==halfTileLanding,"exact cross-sector landing");
 Check(TelepadMath.PlanCalibration(new(120,120,4),255,255,TelepadMath.Powers,6)?.Aim.Sector==6,"trial in sector different from pad");
+var externalPad = new Point3(120, 120, 4);
+var planned = TelepadMath.PlanCalibration(externalPad, 255, 255, TelepadMath.Powers, 9)!;
+var observedHit = TelepadMath.Predict(externalPad, planned.Aim, offset);
+var enteredHit = TelepadMath.ParseTrialLanding($"{observedHit.X} {observedHit.Y}", planned.Aim.Sector);
+Check(enteredHit == observedHit && enteredHit.Z == 9, "manual X Y uses the trial sector");
+Check(TelepadMath.ParseTrialLanding($"{observedHit.X} {observedHit.Y} 9", 9) == observedHit, "manual X Y Z accepted");
+try { TelepadMath.ParseTrialLanding($"{observedHit.X} {observedHit.Y} 4", 9); throw new Exception("Wrong landing sector accepted"); }
+catch (FormatException) { }
+Check(TelepadMath.Fit(externalPad, [new(planned.Aim.Bearing, planned.Aim.Elevation, planned.Aim.Power, enteredHit)])
+    .SequenceEqual(new[] { offset }), "calibrate from manually entered cross-sector hit");
+var anotherSector = TelepadMath.Predict(externalPad, new(80, 45, 30, 11), offset);
+Check(TelepadMath.Solve(externalPad, anotherSector, offset, [30]) is { Sector: 11 } solved &&
+    TelepadMath.Predict(externalPad, solved, offset) == anotherSector, "calibration supports another destination sector");
 foreach(var pad in new[]{origin,new Point3(15,20,5),new Point3(240,240,5)})
 {
     var plan=TelepadMath.PlanCalibration(pad,255,255,TelepadMath.Powers);

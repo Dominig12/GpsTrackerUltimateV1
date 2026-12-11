@@ -13,10 +13,11 @@ public partial class MainWindow
     private long previewVersion;
     private DatasetCacheView<TelescienceReading>? telesci;
     private Calibration? calibration;
-    private string? invalidatedObservations;
+    private readonly List<Jump> observations = [];
+    private Point3? calibrationOrigin;
+    private Aim? trialAim;
     private CalibrationPlan? jumpPlan;
     private ActionTarget? planTarget;
-    private Point3? planOrigin;
     private DatasetRecord<GpsReading>? trialGpsStart;
     private long planVersion;
     private bool recalibrationReported;
@@ -53,20 +54,27 @@ public partial class MainWindow
     private void ClearPlan()
     {
         planVersion++;
+        trialAim = null;
         jumpPlan = null;
         planTarget = null;
-        planOrigin = null;
         ResetTrialGps();
         if (PlanStatus is not null) PlanStatus.Text = "";
+        if (LandingStep is not null) LandingStep.Visibility = Visibility.Collapsed;
+        if (Landing is not null) Landing.Clear();
+        if (PlanTrialButton is not null) PlanTrialButton.IsEnabled = true;
         UpdateTrialButton();
     }
 
     private void InvalidateCalibration(string reason)
     {
         calibration = null;
-        if (Jumps is not null && !string.IsNullOrWhiteSpace(Jumps.Text))
-            invalidatedObservations = Jumps.Text;
+        calibrationOrigin = null;
+        observations.Clear();
         ClearPlan();
+        if (TrialStep is not null) TrialStep.Visibility = Visibility.Collapsed;
+        if (ManualTrial is not null) ManualTrial.Visibility = Visibility.Collapsed;
+        if (TrialParameters is not null) TrialParameters.Clear();
+        if (ResetCalibrationButton is not null) ResetCalibrationButton.Visibility = Visibility.Collapsed;
         if (CalibrationStatus is not null) CalibrationStatus.Text = reason;
         DrawMarkers();
         QueuePreview();
@@ -85,7 +93,10 @@ public partial class MainWindow
     private void UpdateTrialButton()
     {
         if (WriteTrialButton is not null)
-            WriteTrialButton.IsEnabled = !busy && jumpPlan is not null && CanWriteConsole();
+        {
+            WriteTrialButton.Visibility = trialAim is null ? Visibility.Collapsed : Visibility.Visible;
+            WriteTrialButton.IsEnabled = !busy && trialAim is not null && CanWriteConsole();
+        }
     }
 
     private bool CanWriteConsole() =>
@@ -167,8 +178,10 @@ public partial class MainWindow
 
         bool reset = data.Messages?.Contains("Calibration successful.") == true;
         bool expired = data.Messages?.Contains("Calibration required.") == true;
-        if ((expired || (reset && !recalibrationReported)) && (calibration is not null || jumpPlan is not null))
-            InvalidateCalibration("Калибровка консоли изменилась. Сделайте новую пробу.");
+        if ((expired || (reset && !recalibrationReported)) && calibrationOrigin is not null)
+            InvalidateCalibration(expired
+                ? "Сначала выполните перекалибровку игровой консоли."
+                : "Калибровка консоли изменилась. Сделайте новую пробу.");
         recalibrationReported = reset;
 
         string signature = $"{data.Crystals}:{string.Join(",", AvailablePowers(data))}";
@@ -273,26 +286,96 @@ public partial class MainWindow
         QueuePreview();
     }
 
-    private void CalibrationChanged(object s, TextChangedEventArgs e)
+    private void CalibrationChanged(object sender, TextChangedEventArgs e)
     {
-        calibration = null;
-        if (s == Origin)
-        {
-            if (Jumps is not null && !string.IsNullOrWhiteSpace(Jumps.Text))
-                invalidatedObservations = Jumps.Text;
-            ClearPlan();
-        }
-        if (CalibrationStatus is not null) CalibrationStatus.Text = "Нужно рассчитать калибровку.";
-        DrawMarkers();
-        QueuePreview();
+        if (ready)
+            InvalidateCalibration("Подтвердите координаты телепада.");
     }
 
-    private void SetOriginFromGps(object s, RoutedEventArgs e)
+    private void RestartCalibration(object sender, RoutedEventArgs e) =>
+        InvalidateCalibration("Подтвердите координаты телепада.");
+
+    private void SetOriginFromGps(object sender, RoutedEventArgs e)
     {
         if (SelectedGps()?.Value is { Powered: true, Position: { } pos })
             Origin.Text = $"{pos.X} {pos.Y} {pos.Z}";
         else
             CalibrationStatus.Text = "У выбранного GPS нет текущей позиции.";
+    }
+
+    private void ConfirmOrigin(object sender, RoutedEventArgs e)
+    {
+        if (busy) return;
+        try
+        {
+            if (CurrentReading() is not { TelepadLinked: true } reading)
+                throw new InvalidOperationException("Выберите подключённую консоль с телепадом.");
+            if (reading.Messages?.Contains("Calibration required.") == true)
+                throw new InvalidOperationException("Сначала выполните перекалибровку игровой консоли.");
+            var origin = Parse(Origin.Text);
+            if (calibrationOrigin == origin) return;
+
+            calibrationOrigin = origin;
+            TrialSector.ItemsSource ??= Enumerable.Range(TelepadMath.FirstTargetSector,
+                TelepadMath.LastTargetSector - TelepadMath.FirstTargetSector + 1).ToArray();
+            TrialSector.SelectedItem = TelepadMath.IsReachableSector(origin.Z) ? origin.Z : TelepadMath.FirstTargetSector;
+            TrialStep.Visibility = ResetCalibrationButton.Visibility = Visibility.Visible;
+            CalibrationStatus.Text = "";
+            TrialSector.Focus();
+        }
+        catch (Exception ex) { CalibrationStatus.Text = ex.Message; }
+    }
+
+    private void TrialSectorChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ready) return;
+        ClearPlan();
+        DrawMarkers();
+    }
+
+    private void ShowManualTrial(object sender, RoutedEventArgs e)
+    {
+        ClearPlan();
+        DrawMarkers();
+        ManualTrial.Visibility = Visibility.Visible;
+        TrialParameters.Focus();
+    }
+
+    private void ManualTrialChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!ready || trialAim is null || jumpPlan is not null) return;
+        ClearPlan();
+        DrawMarkers();
+    }
+
+    private void ConfirmManualTrial(object sender, RoutedEventArgs e)
+    {
+        if (busy || calibrationOrigin is not { } origin || TrialSector.SelectedItem is not int sector)
+            return;
+
+        var fields = TrialParameters.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length != 3 || !int.TryParse(fields[0], out int bearing) ||
+            !int.TryParse(fields[1], out int elevation) || !int.TryParse(fields[2], out int power) ||
+            !TelepadMath.IsValidAim(new(bearing, elevation, power, sector)))
+        {
+            PlanStatus.Text = "Проверьте азимут, угол и мощность пробы.";
+            return;
+        }
+
+        ShowLandingStep(new(bearing, elevation, power, sector), origin);
+    }
+
+    private void ShowLandingStep(Aim aim, Point3 origin)
+    {
+        trialAim = aim;
+        planTarget = CurrentTarget;
+        RememberTrialGps(origin);
+        PlanStatus.Text = FormatAim(aim);
+        if (jumpPlan is { } plan)
+            PlanStatus.Text += $"\nЗона пробы: X {plan.MinX}–{plan.MaxX}, Y {plan.MinY}–{plan.MaxY}. Проверьте участок перед прыжком.";
+        LandingHint.Text = $"Выполните отправление в игре и введите фактические X Y. Приложение подставит Z {aim.Sector}.";
+        LandingStep.Visibility = Visibility.Visible;
+        UpdateTrialButton();
     }
 
     private void RememberTrialGps(Point3 origin)
@@ -302,16 +385,12 @@ public partial class MainWindow
             new Point3(pos.X, pos.Y, pos.Z) == origin ? gpsSource : null;
     }
 
-    private void CaptureLanding(object s, RoutedEventArgs e)
+    private void CaptureLanding(object sender, RoutedEventArgs e)
     {
-        if (jumpPlan is not { } plan || !SameTarget(planTarget, CurrentTarget))
-        {
-            CalibrationStatus.Text = "Сначала подготовьте пробный прыжок.";
-            return;
-        }
+        if (trialAim is not { } aim || !SameTarget(planTarget, CurrentTarget)) return;
         if (trialGpsStart is not { } baseline)
         {
-            CalibrationStatus.Text = "Для захвата выберите GPS на площадке до пробы. Измерение можно ввести вручную.";
+            CalibrationStatus.Text = "Выберите GPS на площадке до пробы или введите попадание вручную.";
             return;
         }
         var source = SelectedGps();
@@ -321,60 +400,56 @@ public partial class MainWindow
             CalibrationStatus.Text = "Дождитесь обновления того же GPS после пробы.";
             return;
         }
-        if (!TeleportWorkflow.Matches(CurrentReading(), plan.Aim))
+        if (!TeleportWorkflow.Matches(CurrentReading(), aim))
         {
-            CalibrationStatus.Text = "Параметры на консоли изменились. Введите фактическое измерение вручную.";
+            CalibrationStatus.Text = "Параметры на консоли изменились. Введите фактическое попадание вручную.";
             return;
         }
-        if (pos.Z != plan.Aim.Sector || pos.X < plan.MinX || pos.X > plan.MaxX || pos.Y < plan.MinY || pos.Y > plan.MaxY)
+        if (pos.Z != aim.Sector || (jumpPlan is { } plan &&
+            (pos.X < plan.MinX || pos.X > plan.MaxX || pos.Y < plan.MinY || pos.Y > plan.MaxY)))
         {
             CalibrationStatus.Text = "GPS ещё не в пределах расчётной зоны пробы.";
             return;
         }
 
-        var aim = plan.Aim;
-        invalidatedObservations = null;
-        Jumps.Text = $"{aim.Bearing} {aim.Elevation} {aim.Power} {pos.X} {pos.Y} {pos.Z}";
-        Calibrate(s, e);
+        Landing.Text = $"{pos.X} {pos.Y} {pos.Z}";
+        CalibrationStatus.Text = "";
     }
 
-    private async void PlanJump(object s, RoutedEventArgs e)
+    private async void PlanJump(object sender, RoutedEventArgs e)
     {
-        if (busy) return;
+        if (busy || calibrationOrigin is not { } origin || TrialSector.SelectedItem is not int sector) return;
         ClearPlan();
+        ManualTrial.Visibility = Visibility.Collapsed;
         DrawMarkers();
         long revision = planVersion;
+        PlanTrialButton.IsEnabled = false;
         try
         {
-            var current = map ?? throw new InvalidOperationException("Откройте карту сектора для пробного прыжка.");
-            var origin = Parse(Origin.Text);
-            int sector = Level;
-            if (!TelepadMath.IsReachableSector(sector))
-                throw new InvalidOperationException("Откройте для пробы сектор от Z5 до Z15.");
             var chosen = CurrentTarget;
             var reading = CurrentReading();
             if (reading?.TelepadLinked != true)
                 throw new InvalidOperationException("Выберите подключённую консоль с телепадом.");
 
+            var targetMap = sectors.GetValueOrDefault(sector);
+            var (width, height) = targetMap is null
+                ? (DefaultBlankSectorSize.Width, DefaultBlankSectorSize.Height)
+                : (targetMap.Width, targetMap.Height);
             var powers = AvailablePowers(reading);
             PlanStatus.Text = "Расчёт пробного прыжка…";
-            var plan = await Task.Run(() => TelepadMath.PlanCalibration(origin, current.Width, current.Height, powers, sector));
+            var plan = await Task.Run(() => TelepadMath.PlanCalibration(origin, width, height, powers, sector));
             if (revision != planVersion) return;
-            if (map != current || Level != sector || !SameTarget(chosen, CurrentTarget) ||
-                CurrentReading() is not { TelepadLinked: true } latest || !AvailablePowers(latest).SequenceEqual(powers))
-                throw new InvalidOperationException("Сектор или консоль изменились. Подготовьте пробу заново.");
+            if (!SameTarget(chosen, CurrentTarget) || CurrentReading() is not { TelepadLinked: true } latest ||
+                !AvailablePowers(latest).SequenceEqual(powers))
+                throw new InvalidOperationException("Консоль или доступная мощность изменились. Подготовьте пробу заново.");
             if (plan is null)
             {
-                PlanStatus.Text = "Одной пробы с доступной мощностью недостаточно. Введите несколько измерений вручную.";
+                PlanStatus.Text = "Не удалось подобрать одну однозначную пробу. Введите параметры своих проб по очереди.";
                 return;
             }
 
             jumpPlan = plan;
-            planTarget = chosen;
-            planOrigin = origin;
-            RememberTrialGps(origin);
-            PlanStatus.Text = $"{FormatAim(plan.Aim)}\nЗона пробы: X {plan.MinX}–{plan.MaxX}, Y {plan.MinY}–{plan.MaxY}. " +
-                "Проверьте зону на карте и выполните пробное отправление на игровой консоли.";
+            ShowLandingStep(plan.Aim, origin);
         }
         catch (Exception ex)
         {
@@ -382,45 +457,53 @@ public partial class MainWindow
         }
         finally
         {
-            DrawMarkers();
-            UpdateTrialButton();
+            if (revision == planVersion)
+            {
+                PlanTrialButton.IsEnabled = true;
+                DrawMarkers();
+                UpdateTrialButton();
+            }
         }
     }
 
-    private void Calibrate(object s, RoutedEventArgs e)
+    private void Calibrate(object sender, RoutedEventArgs e)
     {
-        calibration = null;
+        if (busy || calibrationOrigin is not { } origin || trialAim is not { } aim) return;
         try
         {
-            if (CurrentReading()?.TelepadLinked != true)
+            if (CurrentReading()?.TelepadLinked != true || !SameTarget(planTarget, CurrentTarget))
                 throw new InvalidOperationException("Выберите подключённую консоль с телепадом.");
-            if (Jumps.Text == invalidatedObservations)
-                throw new InvalidOperationException("Проведите новую пробу и обновите измерения.");
-            var origin = Parse(Origin.Text);
-            var jumps = Jumps.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(ParseJump).ToArray();
+            var landing = TelepadMath.ParseTrialLanding(Landing.Text, aim.Sector);
+            var landingMap = sectors.GetValueOrDefault(landing.Z);
+            var (width, height) = landingMap is null
+                ? (DefaultBlankSectorSize.Width, DefaultBlankSectorSize.Height)
+                : (landingMap.Width, landingMap.Height);
+            if (landing.X <= 1 || landing.X >= width || landing.Y <= 1 || landing.Y >= height)
+                throw new InvalidOperationException("Для калибровки нужно попадание внутри сектора. Игра ограничивает координаты на краю.");
 
-            foreach (var jump in jumps)
-            {
-                var landing = jump.Landing;
-                if (!sectors.TryGetValue(landing.Z, out var landingMap))
-                    throw new InvalidOperationException($"Откройте карту места приземления Z{landing.Z}.");
-                if (landing.X <= 1 || landing.X >= landingMap.Width || landing.Y <= 1 || landing.Y >= landingMap.Height)
-                    throw new InvalidOperationException("Для калибровки нужно приземление внутри карты. Игра ограничивает координаты на краю.");
-            }
+            var jump = new Jump(aim.Bearing, aim.Elevation, aim.Power, landing);
+            if (observations.Contains(jump))
+                throw new InvalidOperationException("Это измерение уже добавлено. Проведите пробу с другими параметрами.");
 
-            var candidates = TelepadMath.Fit(origin, jumps);
+            var candidates = TelepadMath.Fit(origin, [..observations, jump]);
+            if (candidates.Length == 0)
+                throw new InvalidOperationException("Попадание не согласуется с параметрами пробы. Проверьте координаты и настройки.");
+
+            observations.Add(jump);
+            ClearPlan();
+            ManualTrial.Visibility = Visibility.Collapsed;
+            TrialParameters.Clear();
             if (candidates.Length == 1)
             {
                 calibration = candidates[0];
+                TrialStep.Visibility = Visibility.Collapsed;
                 CalibrationStatus.Text = $"Калибровка готова · поправка азимута {calibration.Value.BearingOffset:+0;-0;0}° · " +
                     $"поправка мощности {calibration.Value.PowerOffset:+0;-0;0}";
             }
             else
             {
-                CalibrationStatus.Text = candidates.Length == 0
-                    ? "Проверьте координаты телепада, настройки пробы и место приземления."
-                    : $"Возможных пар поправок: {candidates.Length}. Добавьте ещё одно измерение.";
+                CalibrationStatus.Text = $"Измерений: {observations.Count}. Возможных пар поправок: {candidates.Length}. " +
+                    "Подготовьте следующую пробу с другими параметрами.";
             }
         }
         catch (Exception ex) { CalibrationStatus.Text = ex.Message; }
@@ -430,16 +513,6 @@ public partial class MainWindow
             DrawMarkers();
         }
     }
-
-    private static Jump ParseJump(string line)
-    {
-        var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (fields.Length != 6 || !fields.All(f => int.TryParse(f, out _)))
-            throw new FormatException("Формат измерения: азимут угол мощность X Y Z.");
-        var values = fields.Select(int.Parse).ToArray();
-        return new(values[0], values[1], values[2], new(values[3], values[4], values[5]));
-    }
-
     private static int[] AvailablePowers(TelescienceReading reading) =>
         (reading.PowerOptions ?? []).Where(p => p.State is 1 or 2).Select(p => p.Power).Order().ToArray();
 
@@ -461,12 +534,13 @@ public partial class MainWindow
 
     private async void WriteTrial(object s, RoutedEventArgs e)
     {
-        if (jumpPlan is not { } plan || planOrigin is not { } origin || !SameTarget(planTarget, CurrentTarget)) return;
+        if (trialAim is not { } aim || calibrationOrigin is not { } origin || !SameTarget(planTarget, CurrentTarget)) return;
+        long revision = planVersion;
         await RunConsoleOperation(
-            () => ReferenceEquals(jumpPlan, plan),
+            () => planVersion == revision && trialAim == aim,
             async (workflow, verify, ct) =>
             {
-                await workflow.ConfigureAsync(plan.Aim, ct);
+                await workflow.ConfigureAsync(aim, ct);
                 verify();
                 RememberTrialGps(origin);
                 ActionStatus.Text = "Параметры пробы подтверждены консолью. Выполните пробу в игре.";

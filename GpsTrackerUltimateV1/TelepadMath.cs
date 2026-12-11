@@ -8,6 +8,8 @@ public sealed record CalibrationPlan(Aim Aim, int MinX, int MaxX, int MinY, int 
 
 public static class TelepadMath
 {
+    public const int FirstTargetSector = 5;
+    public const int LastTargetSector = 15;
     public static readonly int[] Powers = [5, 10, 20, 25, 30, 40, 50, 80, 100];
 
     private static readonly Calibration[] PossibleCalibrations =
@@ -15,7 +17,20 @@ public static class TelepadMath
          from bearing in Enumerable.Range(-10, 21)
          select new Calibration(bearing, power)).ToArray();
 
-    public static bool IsReachableSector(int z) => z is >= 5 and <= 15;
+    public static bool IsReachableSector(int z) => z is >= FirstTargetSector and <= LastTargetSector;
+
+    public static Point3 ParseTrialLanding(string text, int trialSector)
+    {
+        var fields = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length is < 2 or > 3 ||
+            !int.TryParse(fields[0], out int x) || x < 1 ||
+            !int.TryParse(fields[1], out int y) || y < 1)
+            throw new FormatException("Введите координаты попадания X Y или X Y Z.");
+        if (!IsReachableSector(trialSector) ||
+            (fields.Length == 3 && (!int.TryParse(fields[2], out int z) || z != trialSector)))
+            throw new FormatException($"Для этой пробы ожидается попадание в Z {trialSector}.");
+        return new(x, y, trialSector);
+    }
 
     public static bool IsValidAim(Aim aim) =>
         aim.Bearing is >= -900 and <= 900 && aim.Elevation is >= 1 and <= 90 &&
@@ -95,7 +110,7 @@ public static class TelepadMath
         IEnumerable<int> available, int? trialSector = null)
     {
         int sector = trialSector ?? origin.Z;
-        if (origin.X < 1 || origin.X > width || origin.Y < 1 || origin.Y > height || !IsReachableSector(sector))
+        if (origin.X < 1 || origin.Y < 1 || width < 3 || height < 3 || !IsReachableSector(sector))
             return null;
 
         double center = Deg(Math.Atan2((width + 1) / 2.0 - origin.X, (height + 1) / 2.0 - origin.Y));

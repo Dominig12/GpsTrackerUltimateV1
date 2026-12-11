@@ -366,23 +366,41 @@
                                 <TextBlock x:Name="ActionStatus" Style="{StaticResource StatusText}" Margin="0,6,0,0"/>
                                 <Expander Header="Калибровка" Margin="0,13,0,0">
                                     <StackPanel>
-                                        <TextBlock Text="Координаты телепада (X Y Z)" Foreground="{StaticResource PadBrush}" Style="{StaticResource FieldLabel}"/>
+                                        <TextBlock Text="1. Координаты телепада (X Y Z)" Foreground="{StaticResource PadBrush}" Style="{StaticResource FieldLabel}"/>
                                         <TextBox x:Name="Origin" TextChanged="CalibrationChanged" FontFamily="Consolas"
                                                  AutomationProperties.Name="Координаты телепада X Y Z"/>
                                         <Button Content="Взять координаты приёмника" Click="SetOriginFromGps" Margin="0,5,0,0"/>
-                                        <TextBlock Text="Пробный прыжок" Style="{StaticResource FieldLabel}" Margin="0,13,0,5"/>
-                                        <Button Content="Рассчитать параметры пробы" Click="PlanJump"/>
-                                        <Button x:Name="WriteTrialButton" Content="Записать параметры пробы" Click="WriteTrial"
-                                                IsEnabled="False" Margin="0,5,0,0"/>
-                                        <TextBlock x:Name="PlanStatus" Style="{StaticResource StatusText}" Margin="0,5,0,0"/>
-                                        <TextBlock Text="Фактические прыжки" Style="{StaticResource FieldLabel}" Margin="0,10,0,2"/>
-                                        <TextBlock Text="Азимут, угол, мощность, X, Y, Z. По одному прыжку на строку, значения через пробел."
-                                                   Style="{StaticResource StatusText}" Margin="0,0,0,5"/>
-                                        <TextBox x:Name="Jumps" AcceptsReturn="True" Height="58" TextChanged="CalibrationChanged"
-                                                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" FontFamily="Consolas"
-                                                 AutomationProperties.Name="Измеренные прыжки"/>
-                                        <Button Content="Взять точку приземления с GPS" Click="CaptureLanding" Margin="0,5,0,0"/>
-                                        <Button Content="Вычислить поправки" Click="Calibrate" Style="{StaticResource PrimaryButton}" Margin="0,7,0,0"/>
+                                        <Button Content="Подтвердить координаты телепада" Click="ConfirmOrigin" Margin="0,5,0,0"/>
+
+                                        <StackPanel x:Name="TrialStep" Visibility="Collapsed">
+                                            <TextBlock Text="2. Подготовьте пробное отправление" Style="{StaticResource FieldLabel}"/>
+                                            <TextBlock Text="Игровой Z приземления" Style="{StaticResource FieldLabel}" Margin="0,0,0,4"/>
+                                            <ComboBox x:Name="TrialSector" SelectionChanged="TrialSectorChanged"
+                                                      AutomationProperties.Name="Игровой Z приземления"/>
+                                            <Button x:Name="PlanTrialButton" Content="Рассчитать параметры пробы" Click="PlanJump" Margin="0,5,0,0"/>
+                                            <Button Content="Ввести параметры своей пробы" Click="ShowManualTrial" Margin="0,5,0,0"/>
+                                            <StackPanel x:Name="ManualTrial" Visibility="Collapsed">
+                                                <TextBlock Text="Азимут, угол и мощность через пробел" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox x:Name="TrialParameters" TextChanged="ManualTrialChanged" FontFamily="Consolas"
+                                                         AutomationProperties.Name="Азимут, угол и мощность пробы"/>
+                                                <Button Content="Подтвердить параметры пробы" Click="ConfirmManualTrial" Margin="0,5,0,0"/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="PlanStatus" Style="{StaticResource StatusText}" Margin="0,5,0,0"/>
+                                            <Button x:Name="WriteTrialButton" Content="Записать параметры пробы" Click="WriteTrial"
+                                                    Visibility="Collapsed" IsEnabled="False" Margin="0,5,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="LandingStep" Visibility="Collapsed">
+                                            <TextBlock Text="3. Введите координаты попадания" Style="{StaticResource FieldLabel}"/>
+                                            <TextBlock x:Name="LandingHint" Style="{StaticResource StatusText}" Margin="0,0,0,5"/>
+                                            <TextBox x:Name="Landing" FontFamily="Consolas"
+                                                     AutomationProperties.Name="Координаты попадания"/>
+                                            <Button Content="Взять координаты попадания с GPS" Click="CaptureLanding" Margin="0,5,0,0"/>
+                                            <Button Content="Вычислить поправки" Click="Calibrate" Style="{StaticResource PrimaryButton}" Margin="0,5,0,0"/>
+                                        </StackPanel>
+
+                                        <Button x:Name="ResetCalibrationButton" Content="Начать калибровку заново" Click="RestartCalibration"
+                                                Visibility="Collapsed" Margin="0,8,0,0"/>
                                         <TextBlock x:Name="CalibrationStatus" Style="{StaticResource StatusText}" Margin="0,6,0,0"/>
                                     </StackPanel>
                                 </Expander>
