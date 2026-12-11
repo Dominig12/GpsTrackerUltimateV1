@@ -17,8 +17,8 @@
     <Button Content="−" Click="ZoomOut" Width="34"/><Button Content="+" Click="ZoomIn" Width="34"/>
     <TextBlock x:Name="MapStatus" Margin="12,0" VerticalAlignment="Center"/>
    </WrapPanel>
-   <ScrollViewer x:Name="Viewport" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" ScrollChanged="ViewportChanged" PreviewMouseWheel="MapWheel" Background="#0C131C">
-    <Grid x:Name="Surface" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#0C131C" MouseLeftButtonDown="PickPoint" MouseRightButtonDown="StartPan" MouseRightButtonUp="EndPan" MouseMove="Pan">
+   <ScrollViewer x:Name="Viewport" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" ScrollChanged="ViewportChanged" PreviewMouseWheel="MapWheel" CanContentScroll="False" Background="#0C131C">
+    <Grid x:Name="Surface" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#0C131C" MouseLeftButtonDown="PickPoint" MouseRightButtonDown="StartPan" MouseRightButtonUp="EndPan" MouseMove="Pan" LostMouseCapture="PanCaptureLost">
      <Grid.LayoutTransform><ScaleTransform x:Name="Scale" ScaleX="0.5" ScaleY="0.5"/></Grid.LayoutTransform>
      <Canvas x:Name="Tiles" IsHitTestVisible="False"/>
      <local:MapOverlay x:Name="Markers" IsHitTestVisible="False"/>

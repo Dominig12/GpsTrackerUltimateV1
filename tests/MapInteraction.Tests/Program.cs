@@ -24,3 +24,40 @@ try{
     MapCatalog.Save(new[]{a2},file);
     Check(MapCatalog.Load(file).SequenceEqual(new[]{a2}),"forget sector persists");
 }finally{if(Directory.Exists(folder))Directory.Delete(folder,true);}
+
+var dmm="""
+"a" = (/obj/item/test{name = "test, item"; vals = list(1,2)},/turf/red,/area/lab)
+"b" = (/turf/blue,/area/lab)
+(1,1,1) = {"
+ab
+ba
+"}
+(1,1,2) = {"
+ba
+ab
+"}
+""";
+var tiles=DmmTileIndex.Parse(dmm,1);
+Check(tiles.Width==2&&tiles.Height==2,"DMM dimensions");
+Check(tiles.At(1,2).Count==3&&tiles.At(1,2)[0].Label=="test, item","DMM nested vars and name override");
+Check(tiles.At(1,1)[0].TypePath=="/turf/blue","north/south orientation");
+Check(DmmTileIndex.Parse(dmm,2).At(1,2)[0].TypePath=="/turf/blue","local Z");
+Check(tiles.At(0,1).Count==0,"outside map");
+var tgm="""
+//MAP CONVERTED
+"aa" = (/turf/red,/area/lab)
+"bb" = (/turf/blue,/area/lab)
+(1,1,1) = {"
+aa
+bb
+"}
+(2,1,1) = {"
+bb
+aa
+"}
+""";
+var columns=DmmTileIndex.Parse(tgm,1);
+Check(columns.Width==2&&columns.Height==2&&columns.At(2,1)[0].TypePath=="/turf/red","TGM columns");
+Check(MapZoomMath.CorrectOffset(100,300,200,1000)==200,"zoom anchor compensation");
+Check(MapZoomMath.CorrectOffset(100,20,200,1000)==0,"zoom clamp left");
+Check(MapZoomMath.CorrectOffset(100,500,200,250)==250,"zoom clamp right");

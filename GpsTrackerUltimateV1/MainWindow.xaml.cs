@@ -35,7 +35,10 @@ public partial class MainWindow : Window
     private MapMarker[] gpsMarkers=[];
     private readonly ObservableCollection<SignalChoice> signalRows=new();
     private bool rendering, renderAgain, busy;
-    private Point? pan;
+    private Point? pan,panStart;
+    private bool panMoved;
+    private readonly Dictionary<int,DmmTileIndex> tileIndexes=new();
+    private ContextMenu? tileMenu;
     private HttpClient? http;
     private InterceptorClient? client;
     private DatasetCacheView<GpsReading>? gps;
@@ -129,7 +132,14 @@ public partial class MainWindow : Window
                 ?await Task.Run(()=>MapRenderer.Open(assignment.Dme,assignment.Dmm),token)
                 :await Task.Run(()=>SpacemanDmmMap.OpenAsync(assignment.Exe is {} exe&&File.Exists(exe)?exe:SpacemanDmmMap.FindExecutable()??throw new IOException("Install SpacemanDMM first."),assignment.Dme,assignment.Dmm,assignment.Layer,token),token);
             if(token.IsCancellationRequested)return;
-            sectors[assignment.Z]=result;
+            DmmTileIndex? index=null;
+            string? inspectError=null;
+            try{index=await Task.Run(()=>DmmTileIndex.Load(assignment.Dmm,assignment.Layer,token),token);}
+            catch(Exception ex) when(!token.IsCancellationRequested){inspectError=ex.Message;}
+            if(token.IsCancellationRequested)return;
+            sectors[assignment.Z]=result;tileIndexes.Remove(assignment.Z);
+            if(index is not null&&index.Width==result.Width&&index.Height==result.Height)tileIndexes[assignment.Z]=index;
+            else if(index is not null)inspectError="Tile index dimensions differ from rendered map.";
             if(save){
                 assignments[assignment.Z]=assignment;lastDme=assignment.Dme;
                 try{MapCatalog.Save(assignments.Values);}catch(Exception ex){ActionStatus.Text="Could not save map catalog: "+ex.Message;}
@@ -137,6 +147,7 @@ public partial class MainWindow : Window
             if(Level==assignment.Z)ActivateMap(assignment.Z);
             else MapStatus.Text=$"Prepared Z {assignment.Z}; select it in the Z list.";
             UpdateSectorChoices();
+            if(inspectError is not null)ActionStatus.Text="Tile inspector: "+inspectError;
         }catch(Exception ex){if(!token.IsCancellationRequested)MapStatus.Text=ex.Message;}
     }
     private async Task SwitchSector(int z)
@@ -173,7 +184,7 @@ public partial class MainWindow : Window
     {
         int z=Level;if(!assignments.ContainsKey(z)&&!sectors.ContainsKey(z))return;
         if(MessageBox.Show(this,$"Forget the map assigned to live Z {z}? (Cached images remain on disk.)","Forget map",MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
-        mapLoad?.Cancel();assignments.Remove(z);sectors.Remove(z);ActivateMap(z);UpdateSectorChoices();
+        mapLoad?.Cancel();assignments.Remove(z);sectors.Remove(z);tileIndexes.Remove(z);ActivateMap(z);UpdateSectorChoices();
         try{MapCatalog.Save(assignments.Values);}catch(Exception ex){MapStatus.Text=ex.Message;}
     }
     private async Task RenderVisible()
@@ -219,18 +230,41 @@ public partial class MainWindow : Window
         }catch(Exception ex){MapStatus.Text=ex.Message;}finally{rendering=false;}
     }
     private async void ViewportChanged(object sender,ScrollChangedEventArgs e){DrawMarkers();await RenderVisible();}
+    private ScrollContentPresenter? ContentViewport()
+    {
+        Viewport.ApplyTemplate();
+        return Viewport.Template.FindName("PART_ScrollContentPresenter",Viewport) as ScrollContentPresenter;
+    }
     private void Zoom(double factor,Point? anchor=null)
     {
         if(map is null)return;
-        var p=anchor??new Point(Viewport.ViewportWidth/2,Viewport.ViewportHeight/2);
-        double old=Scale.ScaleX,next=Math.Clamp(old*factor,0.125,4);
-        double x=(Viewport.HorizontalOffset+p.X)*next/old-p.X,y=(Viewport.VerticalOffset+p.Y)*next/old-p.Y;
+        var presenter=ContentViewport();
+        if(presenter is null)return;
+        var screen=anchor??new Point(presenter.ActualWidth/2,presenter.ActualHeight/2);
+        // Use the actual visual transform rather than adding scroll offsets to
+        // coordinates relative to the outer ScrollViewer (which includes chrome).
+        Viewport.UpdateLayout();
+        var world=presenter.TranslatePoint(screen,Surface);
+        double next=Math.Clamp(Scale.ScaleX*factor,0.125,4);
+        if(next==Scale.ScaleX)return;
+        FollowGps.IsChecked=false;
         Scale.ScaleX=Scale.ScaleY=next;
-        Viewport.ScrollToHorizontalOffset(Math.Max(0,x));Viewport.ScrollToVerticalOffset(Math.Max(0,y));DrawMarkers();_=RenderVisible();
+        // ScrollViewer clamps against the old extent until layout has run.
+        Viewport.UpdateLayout();
+        var projected=Surface.TranslatePoint(world,presenter);
+        double x=MapZoomMath.CorrectOffset(Viewport.HorizontalOffset,projected.X,screen.X,Viewport.ScrollableWidth);
+        double y=MapZoomMath.CorrectOffset(Viewport.VerticalOffset,projected.Y,screen.Y,Viewport.ScrollableHeight);
+        Viewport.ScrollToHorizontalOffset(x);Viewport.ScrollToVerticalOffset(y);
+        Viewport.UpdateLayout();
+        DrawMarkers();_=RenderVisible();
     }
     private void ZoomIn(object s,RoutedEventArgs e)=>Zoom(1.25);
     private void ZoomOut(object s,RoutedEventArgs e)=>Zoom(0.8);
-    private void MapWheel(object s,MouseWheelEventArgs e){Zoom(e.Delta>0?1.25:0.8,e.GetPosition(Viewport));e.Handled=true;}
+    private void MapWheel(object s,MouseWheelEventArgs e)
+    {
+        if(ContentViewport() is {} presenter)Zoom(Math.Pow(1.25,e.Delta/120.0),e.GetPosition(presenter));
+        e.Handled=true;
+    }
     private void Center(Point3 p)
     {
         if(map is null||p.Z!=Level)return;
@@ -251,15 +285,78 @@ public partial class MainWindow : Window
             Center(new(pos.X,pos.Y,pos.Z));
         }
     }
-    private void StartPan(object s,MouseButtonEventArgs e){FollowGps.IsChecked=false;pan=e.GetPosition(Viewport);Surface.CaptureMouse();e.Handled=true;}
-    private void EndPan(object s,MouseButtonEventArgs e){pan=null;Surface.ReleaseMouseCapture();}
-    private void Pan(object s,MouseEventArgs e){if(pan is not Point old||e.RightButton!=MouseButtonState.Pressed)return;var p=e.GetPosition(Viewport);Viewport.ScrollToHorizontalOffset(Viewport.HorizontalOffset+old.X-p.X);Viewport.ScrollToVerticalOffset(Viewport.VerticalOffset+old.Y-p.Y);pan=p;}
+    private void StartPan(object s,MouseButtonEventArgs e)
+    {
+        if(map is null)return;
+        panStart=pan=e.GetPosition(Viewport);panMoved=false;Surface.CaptureMouse();e.Handled=true;
+    }
+    private void EndPan(object s,MouseButtonEventArgs e)
+    {
+        bool click=panStart is not null&&!panMoved;
+        var point=TileAt(e.GetPosition(Surface));
+        pan=null;panStart=null;Surface.ReleaseMouseCapture();e.Handled=true;
+        if(click&&point is {} tile)ShowTileMenu(tile);
+    }
+    private void Pan(object s,MouseEventArgs e)
+    {
+        if(pan is not Point old||panStart is not Point start||e.RightButton!=MouseButtonState.Pressed)return;
+        var p=e.GetPosition(Viewport);
+        if(!panMoved){
+            if(Math.Abs(p.X-start.X)<SystemParameters.MinimumHorizontalDragDistance&&Math.Abs(p.Y-start.Y)<SystemParameters.MinimumVerticalDragDistance)return;
+            panMoved=true;FollowGps.IsChecked=false;
+        }
+        Viewport.ScrollToHorizontalOffset(Viewport.HorizontalOffset+old.X-p.X);
+        Viewport.ScrollToVerticalOffset(Viewport.VerticalOffset+old.Y-p.Y);pan=p;
+    }
+    private void PanCaptureLost(object s,MouseEventArgs e){pan=null;panStart=null;}
+    private Point3? TileAt(Point p)
+    {
+        if(map is null||Level<1)return null;
+        int x=(int)Math.Floor(p.X/32)+1,y=map.Height-(int)Math.Floor(p.Y/32);
+        return x>=1&&x<=map.Width&&y>=1&&y<=map.Height?new Point3(x,y,Level):null;
+    }
     private void PickPoint(object s,MouseButtonEventArgs e)
     {
-        if(map is null||Level<1)return;var p=e.GetPosition(Surface);
-        int x=(int)Math.Floor(p.X/32)+1,y=map.Height-(int)Math.Floor(p.Y/32);
-        if(x<1||x>map.Width||y<1||y>map.Height)return;
-        Select(new(x,y,Level));
+        if(TileAt(e.GetPosition(Surface)) is {} point)Select(point);
+    }
+    private void ShowTileMenu(Point3 point)
+    {
+        if(tileMenu is not null)tileMenu.IsOpen=false;
+        var menu=new ContextMenu{PlacementTarget=Surface,Placement=System.Windows.Controls.Primitives.PlacementMode.MousePoint,MaxHeight=520};
+        tileMenu=menu;
+        menu.Items.Add(new MenuItem{Header=$"Tile {point.X}, {point.Y}, {point.Z} — static DMM",IsEnabled=false});
+        var selectItem=new MenuItem{Header="Set as teleport target"};
+        selectItem.Click+=(_,_)=>Select(point);menu.Items.Add(selectItem);
+        var copy=new MenuItem{Header="Copy coordinates"};
+        copy.Click+=(_,_)=>TryCopy($"{point.X} {point.Y} {point.Z}");menu.Items.Add(copy);
+        menu.Items.Add(new Separator());
+        if(tileIndexes.TryGetValue(point.Z,out var index)){
+            var atoms=index.At(point.X,point.Y);
+            if(atoms.Count==0)menu.Items.Add(new MenuItem{Header="No static objects indexed",IsEnabled=false});
+            foreach(var group in atoms.GroupBy(a=>a.Category).OrderBy(g=>g.Key=="area"?2:g.Key=="turf"?1:0)){
+                var category=new MenuItem{Header=$"{group.Key} ({group.Count()})"};
+                foreach(var atom in group){
+                    var item=new MenuItem{Header=atom.Label,ToolTip=atom.TypePath};
+                    var path=new MenuItem{Header="Copy type path"};
+                    path.Click+=(_,_)=>TryCopy(atom.TypePath);item.Items.Add(path);
+                    item.Items.Add(new MenuItem{Header=atom.TypePath,IsEnabled=false});
+                    if(!string.IsNullOrWhiteSpace(atom.Overrides)){
+                        var props=new MenuItem{Header="Show map overrides"};
+                        props.Click+=(_,_)=>MessageBox.Show(this,atom.Overrides,atom.TypePath);
+                        item.Items.Add(props);
+                    }
+                    category.Items.Add(item);
+                }
+                menu.Items.Add(category);
+            }
+        }else menu.Items.Add(new MenuItem{Header="Static tile index unavailable — reload source map",IsEnabled=false});
+        var live=gpsMarkers.Where(m=>m.Point==point).ToArray();
+        if(live.Length>0){menu.Items.Add(new Separator());foreach(var marker in live)menu.Items.Add(new MenuItem{Header="GPS: "+marker.Label,IsEnabled=false});}
+        menu.IsOpen=true;
+    }
+    private void TryCopy(string text)
+    {
+        try{Clipboard.SetText(text);}catch(System.Runtime.InteropServices.ExternalException){ActionStatus.Text="Clipboard unavailable.";}
     }
     private void Select(Point3 p){selected=p;Destination.Text=$"{p.X} {p.Y} {p.Z}";DrawMarkers();}
     private void MapZChanged(object s,TextChangedEventArgs e)
