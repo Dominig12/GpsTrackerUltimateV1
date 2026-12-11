@@ -10,6 +10,7 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet run --project tests/TelepadMath.Tests/TelepadMath.Tests.csproj -c Release
       - run: dotnet run --project tests/InterceptorIntegration.Tests/InterceptorIntegration.Tests.csproj -c Release
+      - run: dotnet run --project tests/MapInteraction.Tests/MapInteraction.Tests.csproj -c Release
       - name: Install pinned SpacemanDMM
         shell: pwsh
         run: |

@@ -1,6 +1,7 @@
 <Window x:Class="GpsTrackerUltimateV1.MainWindow"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:local="clr-namespace:GpsTrackerUltimateV1"
  Title="Station navigation / Telescience" Width="1400" Height="900" MinWidth="850" MinHeight="600" Background="#18212C" Foreground="#E5EDF5">
  <Grid Margin="12">
   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="340"/></Grid.ColumnDefinitions>
@@ -9,7 +10,9 @@
     <ComboBox x:Name="Backend" SelectedIndex="0" Width="140"><ComboBoxItem Content="SpacemanDMM"/><ComboBoxItem Content="IKVM legacy"/></ComboBox>
     <TextBlock Text=" DMM layer:" VerticalAlignment="Center"/><TextBox x:Name="DmmLayer" Text="1" Width="36"/>
     <Button Content="Load DME / DMM" Click="LoadMap" Padding="12,6"/>
+    <ComboBox x:Name="SectorChoices" Width="62" SelectionChanged="SectorSelected" ToolTip="Prepared live Z sectors"/>
     <TextBlock Text="   Map Z:" VerticalAlignment="Center"/><TextBox x:Name="MapZ" Text="5" Width="44" TextChanged="MapZChanged"/>
+    <Button Content="Fit" Click="FitMap" Padding="8,3"/><Button Content="GPS" Click="CenterGps" Padding="8,3"/><CheckBox x:Name="FollowGps" Content="Follow" Foreground="#E5EDF5" Margin="6,0" VerticalAlignment="Center"/>
     <Button Content="−" Click="ZoomOut" Width="34"/><Button Content="+" Click="ZoomIn" Width="34"/>
     <TextBlock x:Name="MapStatus" Margin="12,0" VerticalAlignment="Center"/>
    </WrapPanel>
@@ -17,12 +20,19 @@
     <Grid x:Name="Surface" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#0C131C" MouseLeftButtonDown="PickPoint" MouseRightButtonDown="StartPan" MouseRightButtonUp="EndPan" MouseMove="Pan">
      <Grid.LayoutTransform><ScaleTransform x:Name="Scale" ScaleX="0.5" ScaleY="0.5"/></Grid.LayoutTransform>
      <Canvas x:Name="Tiles" IsHitTestVisible="False"/>
-     <Canvas x:Name="Markers" IsHitTestVisible="False"/>
+     <local:MapOverlay x:Name="Markers" IsHitTestVisible="False"/>
     </Grid>
    </ScrollViewer>
   </DockPanel>
-  <ScrollViewer Grid.Column="1" Margin="12,0,0,0" VerticalScrollBarVisibility="Auto">
-   <StackPanel>
+  <DockPanel Grid.Column="1" Margin="12,0,0,0">
+   <Border DockPanel.Dock="Bottom" Background="#263747" Padding="10" CornerRadius="6"><StackPanel>
+    <TextBlock Text="TELEPORT TARGET" FontWeight="Bold" FontSize="16"/>
+    <TextBox x:Name="Destination" TextChanged="DestinationChanged" Margin="0,6"/>
+    <TextBlock x:Name="AimStatus" TextWrapping="Wrap" Margin="0,4"/>
+    <UniformGrid Columns="2"><Button x:Name="SendButton" Content="Send" Click="Send" IsEnabled="False" Padding="8"/><Button x:Name="ReceiveButton" Content="Receive" Click="Receive" IsEnabled="False" Padding="8"/></UniformGrid>
+    <TextBlock x:Name="ActionStatus" TextWrapping="Wrap" Margin="0,8"/>
+   </StackPanel></Border>
+   <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="0,0,0,8">
     <TextBlock Text="INTERCEPTOR" FontWeight="Bold" FontSize="18"/>
     <TextBox x:Name="Endpoint" Text="http://127.0.0.1:5000/" Margin="0,6"/>
     <TextBlock Text="Read key"/><PasswordBox x:Name="ReadKey"/>
@@ -31,7 +41,7 @@
     <TextBlock x:Name="ConnectionStatus" TextWrapping="Wrap"/>
     <TextBlock Text="GPS source" Margin="0,12,0,2"/><ComboBox x:Name="GpsSources" SelectionChanged="GpsChanged"/>
     <TextBlock x:Name="GpsPosition" TextWrapping="Wrap" Margin="0,3"/>
-    <ListBox x:Name="Signals" Height="110" SelectionChanged="SignalSelected"/>
+    <ListBox x:Name="Signals" Height="160" SelectionChanged="SignalSelected" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"/>
     <TextBlock Text="TELEPAD" FontWeight="Bold" FontSize="18" Margin="0,12,0,0"/>
     <Button Content="Refresh console targets" Click="RefreshTargets" Margin="0,4"/>
     <ComboBox x:Name="Targets" SelectionChanged="TargetChanged"/>
@@ -45,12 +55,7 @@
     <Button Content="Use current GPS as landing" Click="CaptureLanding" Margin="0,4"/>
     <Button Content="Calculate calibration" Click="Calibrate" Margin="0,4"/>
     <TextBlock x:Name="CalibrationStatus" TextWrapping="Wrap"/>
-    <TextBlock Text="Destination (X Y Z)" Margin="0,8,0,0"/><TextBox x:Name="Destination"/>
-    <Button Content="Calculate preview" Click="Preview" Margin="0,4"/>
-    <TextBlock x:Name="AimStatus" TextWrapping="Wrap"/>
-    <WrapPanel><Button x:Name="SendButton" Content="Send" Click="Send" Padding="25,8"/><Button x:Name="ReceiveButton" Content="Receive" Click="Receive" Padding="25,8"/></WrapPanel>
-    <TextBlock x:Name="ActionStatus" TextWrapping="Wrap" Margin="0,8"/>
-   </StackPanel>
-  </ScrollViewer>
+   </StackPanel></ScrollViewer>
+  </DockPanel>
  </Grid>
 </Window>
