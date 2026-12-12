@@ -1,0 +1,68 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Interceptor.Core.Actions;
+
+namespace GpsTrackerUltimateV1;
+
+internal sealed record SavedConnection(string Endpoint, string ReadKey, string ActionKey);
+
+internal sealed record ConsoleCalibrationKey(string Endpoint, string SourceId, string SessionId, string WindowKey)
+{
+    public static ConsoleCalibrationKey? From(Uri? endpoint, ActionTarget? target) =>
+        endpoint is not null && target is { InterfaceName: "Telesci" } && !string.IsNullOrWhiteSpace(target.WindowKey)
+            ? new(endpoint.AbsoluteUri, target.Identity.SourceId, target.Identity.SessionId, target.WindowKey)
+            : null;
+}
+
+internal sealed record SavedCalibration(ConsoleCalibrationKey Console, Point3 Origin, Calibration Offsets);
+
+internal static class TrackerPreferences
+{
+    private static readonly string DirectoryPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GpsTrackerUltimate");
+
+    public static SavedConnection? LoadConnection(string? path = null)
+    {
+        path ??= Path.Combine(DirectoryPath, "connection.dat");
+        if (!File.Exists(path)) return null;
+        byte[] clear = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
+        try { return JsonSerializer.Deserialize<SavedConnection>(clear); }
+        finally { CryptographicOperations.ZeroMemory(clear); }
+    }
+
+    public static void SaveConnection(SavedConnection settings, string? path = null)
+    {
+        path ??= Path.Combine(DirectoryPath, "connection.dat");
+        byte[] clear = JsonSerializer.SerializeToUtf8Bytes(settings);
+        try { WriteAtomic(path, ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser)); }
+        finally { CryptographicOperations.ZeroMemory(clear); }
+    }
+
+    public static Dictionary<ConsoleCalibrationKey, SavedCalibration> LoadCalibrations(string? path = null)
+    {
+        path ??= Path.Combine(DirectoryPath, "calibrations.json");
+        if (!File.Exists(path)) return [];
+        var entries = JsonSerializer.Deserialize<SavedCalibration[]>(File.ReadAllBytes(path)) ?? [];
+        return entries.Where(x => x?.Console is not null)
+            .GroupBy(x => x.Console).ToDictionary(group => group.Key, group => group.Last());
+    }
+
+    public static void SaveCalibrations(IEnumerable<SavedCalibration> settings, string? path = null) =>
+        WriteAtomic(path ?? Path.Combine(DirectoryPath, "calibrations.json"), JsonSerializer.SerializeToUtf8Bytes(settings));
+
+    private static void WriteAtomic(string path, byte[] bytes)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temporary, bytes);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+}

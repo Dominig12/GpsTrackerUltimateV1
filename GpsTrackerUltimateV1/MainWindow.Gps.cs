@@ -53,6 +53,22 @@ public partial class MainWindow
 
     private void InitializeNavigation()
     {
+        bool autoConnect = false;
+        try
+        {
+            if (TrackerPreferences.LoadConnection() is { } saved)
+            {
+                Endpoint.Text = saved.Endpoint;
+                ReadKey.Password = saved.ReadKey;
+                ActionKey.Password = saved.ActionKey;
+                autoConnect = !string.IsNullOrWhiteSpace(saved.Endpoint) && !string.IsNullOrWhiteSpace(saved.ReadKey);
+            }
+        }
+        catch (Exception)
+        {
+            CredentialStatus.Text = "Не удалось восстановить сохранённые ключи.";
+        }
+        LoadCalibrationPreferences();
         gpsTimer.Tick += (_, _) =>
         {
             if (!gpsDirty)
@@ -63,7 +79,12 @@ public partial class MainWindow
         };
         Signals.ItemsSource = signalRows;
         gpsTimer.Start();
-        Loaded += (_, _) => RestoreMaps();
+        Loaded += (_, _) =>
+        {
+            RestoreMaps();
+            if (autoConnect && connection is null)
+                ConnectToInterceptor(saveCredentials: false);
+        };
         Closed += (_, _) =>
         {
             gpsTimer.Stop();
@@ -74,7 +95,9 @@ public partial class MainWindow
         };
     }
 
-    private void Connect(object sender, RoutedEventArgs e)
+    private void Connect(object sender, RoutedEventArgs e) => ConnectToInterceptor(saveCredentials: true);
+
+    private void ConnectToInterceptor(bool saveCredentials)
     {
         if (busy)
             return;
@@ -90,6 +113,8 @@ public partial class MainWindow
         {
             FollowGps.IsChecked = false;
             selectedGpsIdentity = null;
+            calibrationConsole = null;
+            InvalidateCalibration("Выберите консоль теленауки.");
         }
 
         connection?.Cancel();
@@ -101,7 +126,6 @@ public partial class MainWindow
         Targets.ItemsSource = null;
         UpdateGpsChoices();
         UpdateGpsPresentation();
-        InvalidateCalibration("После подключения нужна калибровка.");
 
         var token = (connection = new CancellationTokenSource()).Token;
         try
@@ -118,6 +142,18 @@ public partial class MainWindow
             };
             var current = client = new(http, ReadKey.Password,
                 string.IsNullOrWhiteSpace(ActionKey.Password) ? null : ActionKey.Password);
+            if (saveCredentials)
+            {
+                try
+                {
+                    TrackerPreferences.SaveConnection(new(endpoint.AbsoluteUri, ReadKey.Password, ActionKey.Password));
+                    CredentialStatus.Text = "";
+                }
+                catch (Exception)
+                {
+                    CredentialStatus.Text = "Не удалось сохранить ключи на этом компьютере.";
+                }
+            }
             ConnectionStatus.Text = "Подключение…";
             _ = Task.Run(() => WatchGps(current, token), token);
             _ = WatchConsole(current, token);

@@ -23,7 +23,10 @@ public partial class MainWindow
     private bool recalibrationReported;
     private string? previewPowers;
     private bool refreshingTargets, updatingTargets;
-    private ActionTarget? selectedConsole;
+    private ActionTarget? observedConsole;
+    private ConsoleCalibrationKey? calibrationConsole;
+    private Dictionary<ConsoleCalibrationKey, SavedCalibration> savedCalibrations = [];
+    private bool restoringCalibration, calibrationStorageFailed;
 
     private sealed record ConsoleChoice(ActionTarget Target)
     {
@@ -147,7 +150,7 @@ public partial class MainWindow
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             telesci = null;
-            InvalidateCalibration("Потеряно подключение к консоли.");
+            QueuePreview();
             ConsoleStatus.Text = ex.Message;
         }
     }
@@ -162,26 +165,80 @@ public partial class MainWindow
 
     private TelescienceReading? CurrentReading() => CurrentRecord()?.Value;
 
+    private void LoadCalibrationPreferences()
+    {
+        try { savedCalibrations = TrackerPreferences.LoadCalibrations(); }
+        catch (Exception)
+        {
+            calibrationStorageFailed = true;
+            CalibrationStatus.Text = "Не удалось прочитать сохранённую калибровку.";
+        }
+    }
+
+    private void SaveCalibrationPreferences()
+    {
+        try
+        {
+            TrackerPreferences.SaveCalibrations(savedCalibrations.Values);
+            calibrationStorageFailed = false;
+        }
+        catch (Exception) { calibrationStorageFailed = true; }
+    }
+
+    private void ForgetCurrentCalibration()
+    {
+        if (calibrationConsole is { } key && savedCalibrations.Remove(key))
+            SaveCalibrationPreferences();
+    }
+
+    private void RestoreCalibration()
+    {
+        if (calibrationOrigin is not null || calibrationConsole is not { } key ||
+            !savedCalibrations.TryGetValue(key, out var saved))
+            return;
+
+        calibrationOrigin = saved.Origin;
+        calibration = saved.Offsets;
+        restoringCalibration = true;
+        try { Origin.Text = $"{saved.Origin.X} {saved.Origin.Y} {saved.Origin.Z}"; }
+        finally { restoringCalibration = false; }
+        ResetCalibrationButton.Visibility = Visibility.Visible;
+        CalibrationStatus.Text = "Восстановлена сохранённая калибровка.";
+        DrawMarkers();
+        QueuePreview();
+    }
+
     private void UpdateConsolePresentation()
     {
         var data = CurrentReading();
         ConsoleStatus.Text = data is null
             ? "Откройте игровую консоль теленауки и выберите её."
             : $"Азимут {data.BearingDegrees}° · угол {data.ElevationDegrees}° · Z {data.Sector}\n{string.Join(" ", data.Messages ?? [])}";
-        if (data?.TelepadLinked != true)
+        if (data is null)
         {
-            InvalidateCalibration(data is null ? "Ожидание данных консоли." : "Консоль ещё не связана с площадкой.");
-            recalibrationReported = false;
+            previewPowers = null;
+            QueuePreview();
+            return;
+        }
+        if (data.TelepadLinked != true)
+        {
+            if (data.TelepadLinked == false) ForgetCurrentCalibration();
+            InvalidateCalibration("Консоль ещё не связана с площадкой.");
             previewPowers = null;
             return;
         }
 
         bool reset = data.Messages?.Contains("Calibration successful.") == true;
         bool expired = data.Messages?.Contains("Calibration required.") == true;
-        if ((expired || (reset && !recalibrationReported)) && calibrationOrigin is not null)
+        if (expired || (reset && !recalibrationReported))
+        {
+            ForgetCurrentCalibration();
             InvalidateCalibration(expired
                 ? "Сначала выполните перекалибровку игровой консоли."
                 : "Калибровка консоли изменилась. Сделайте новую пробу.");
+        }
+        else
+            RestoreCalibration();
         recalibrationReported = reset;
 
         string signature = $"{data.Crystals}:{string.Join(",", AvailablePowers(data))}";
@@ -214,7 +271,6 @@ public partial class MainWindow
                         {
                             ActionStatus.Text = "Поиск консоли · " + ex.Message;
                             Targets.ItemsSource = null;
-                            InvalidateCalibration("Не удалось обновить список консолей.");
                         }
                     }
                 }
@@ -276,24 +332,42 @@ public partial class MainWindow
     private void ApplyTargetSelection()
     {
         var target = CurrentTarget;
-        if (!SameTarget(selectedConsole, target))
+        var key = ConsoleCalibrationKey.From(http?.BaseAddress, target);
+        if (target is not null && !SameTarget(target, observedConsole))
+        {
+            observedConsole = target;
+            recalibrationReported = false;
+        }
+        if (target is not null && key != calibrationConsole)
         {
             InvalidateCalibration("Откалибруйте выбранную консоль.");
             recalibrationReported = false;
+            calibrationConsole = key;
         }
-        selectedConsole = target;
+        else if (target is not null && planTarget is not null && !SameTarget(target, planTarget))
+        {
+            planVersion++;
+            planTarget = target;
+            ResetTrialGps();
+        }
         if (ConsoleStatus is not null) UpdateConsolePresentation();
         QueuePreview();
     }
 
     private void CalibrationChanged(object sender, TextChangedEventArgs e)
     {
-        if (ready)
+        if (ready && !restoringCalibration)
+        {
+            if (CurrentTarget is not null || calibrationOrigin is not null) ForgetCurrentCalibration();
             InvalidateCalibration("Подтвердите координаты телепада.");
+        }
     }
 
-    private void RestartCalibration(object sender, RoutedEventArgs e) =>
+    private void RestartCalibration(object sender, RoutedEventArgs e)
+    {
+        ForgetCurrentCalibration();
         InvalidateCalibration("Подтвердите координаты телепада.");
+    }
 
     private void SetOriginFromGps(object sender, RoutedEventArgs e)
     {
@@ -496,9 +570,16 @@ public partial class MainWindow
             if (candidates.Length == 1)
             {
                 calibration = candidates[0];
+                if (calibrationConsole is { } key)
+                {
+                    savedCalibrations[key] = new(key, origin, calibration.Value);
+                    SaveCalibrationPreferences();
+                }
                 TrialStep.Visibility = Visibility.Collapsed;
                 CalibrationStatus.Text = $"Калибровка готова · поправка азимута {calibration.Value.BearingOffset:+0;-0;0}° · " +
                     $"поправка мощности {calibration.Value.PowerOffset:+0;-0;0}";
+                if (calibrationStorageFailed)
+                    CalibrationStatus.Text += "\nНе удалось сохранить калибровку на этом компьютере.";
             }
             else
             {
@@ -591,7 +672,13 @@ public partial class MainWindow
 
                 ActionStatus.Text = "Команда передана. Ожидание ответа игры…";
                 string? outcome = await ObserveTeleport(before, ct);
-                ActionStatus.Text = outcome is null ? "Команда передана. Игра не подтвердила результат." : "Консоль · " + outcome;
+                ActionStatus.Text = outcome switch
+                {
+                    null => "Команда передана. Игра не подтвердила результат.",
+                    _ when outcome.Contains("Teleport successful.", StringComparison.Ordinal) =>
+                        "Консоль подтвердила срабатывание. Фактическое положение можно проверить по GPS.",
+                    _ => "Консоль · " + outcome,
+                };
             });
     }
 

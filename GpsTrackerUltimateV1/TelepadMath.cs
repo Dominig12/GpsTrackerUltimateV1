@@ -44,6 +44,14 @@ public static class TelepadMath
 
     public static Point3 Predict(Point3 origin, Aim aim, Calibration offset)
     {
+        var (x, y) = Project(origin, aim, offset);
+        return new(RoundTile(x), RoundTile(y), aim.Sector);
+    }
+
+    private static int RoundTile(float position) => (int)Math.Floor((double)position + 0.5);
+
+    private static (float X, float Y) Project(Point3 origin, Aim aim, Calibration offset)
+    {
         // Preserve the DM calculation order and single-precision intermediates.
         // Using the double-angle identity in double precision changes half-tile landings.
         int power = Math.Clamp(aim.Power + offset.PowerOffset, 1, 1000);
@@ -55,9 +63,7 @@ public static class TelepadMath
         double bearing = Rad(aim.Bearing + offset.BearingOffset);
         float shiftX = range * (float)Math.Sin(bearing);
         float shiftY = range * (float)Math.Cos(bearing);
-        float x = origin.X + shiftX;
-        float y = origin.Y + shiftY;
-        return new((int)Math.Floor((double)x + 0.5), (int)Math.Floor((double)y + 0.5), aim.Sector);
+        return (origin.X + shiftX, origin.Y + shiftY);
     }
 
     private readonly record struct Bounds(double Min, double Max, double Bearing, double Low, double High);
@@ -163,6 +169,8 @@ public static class TelepadMath
             ];
             int minBearing = Lower(bounds.Bearing - offset.BearingOffset + bounds.Low);
             int maxBearing = Upper(bounds.Bearing - offset.BearingOffset + bounds.High);
+            Aim? bestAim = null;
+            double bestDeviation = double.PositiveInfinity;
             foreach (var (start, end) in elevations)
             {
                 for (int elevation = start; elevation <= end; elevation++)
@@ -171,10 +179,25 @@ public static class TelepadMath
                     {
                         int normalized = (bearing % 360 + 360) % 360;
                         var aim = new Aim(normalized, elevation, power, destination.Z);
-                        if (Predict(origin, aim, offset) == destination) return aim;
+                        var (x, y) = Project(origin, aim, offset);
+                        if (RoundTile(x) != destination.X || RoundTile(y) != destination.Y)
+                            continue;
+
+                        // Minimize the distance to the center on the worse axis. This
+                        // maximizes the margin before either axis rounds to a neighbor.
+                        double deviation = Math.Max(Math.Abs((double)x - destination.X), Math.Abs((double)y - destination.Y));
+                        if (deviation < bestDeviation)
+                        {
+                            bestAim = aim;
+                            bestDeviation = deviation;
+                        }
+                        if (deviation == 0)
+                            return aim;
                     }
                 }
             }
+            if (bestAim is not null)
+                return bestAim;
         }
         return null;
     }

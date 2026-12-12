@@ -18,6 +18,12 @@ Check(TelepadMath.Predict(origin,new(90,45,10,5),new(0,0))==new Point3(130,120,5
 var halfTile=new Aim(240,15,30,6);
 var halfTileLanding=new Point3(81,98,6);
 Check(TelepadMath.Predict(origin,halfTile,new(0,0))==halfTileLanding,"BYOND half-tile rounding");
+// DreamDaemon also verified this boundary-sensitive trajectory with both calibration offsets applied.
+Check(TelepadMath.Predict(origin,new(-4,59,25,6),new(10,-3))==new Point3(124,163,6),
+    "BYOND rounding with signed bearing and power offset");
+var nearTile = new Point3(120,122,6);
+Check(TelepadMath.Solve(origin,nearTile,new(0,0),[5,10])==new Aim(0,27,5,6),
+    "maximum rounding margin among exact settings at the lowest available power");
 var crossSector=TelepadMath.Solve(origin,halfTileLanding,new(0,0),new[]{30});
 Check(crossSector is {} crossAim&&TelepadMath.Predict(origin,crossAim,new(0,0))==halfTileLanding,"exact cross-sector landing");
 Check(TelepadMath.PlanCalibration(new(120,120,4),255,255,TelepadMath.Powers,6)?.Aim.Sector==6,"trial in sector different from pad");
