@@ -1,9 +1,12 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Net;
 using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
+using BmTools;
 using Interceptor.Core;
 using Interceptor.Core.Datasets;
 using Interceptor.Sdk;
@@ -53,20 +56,26 @@ public partial class MainWindow
 
     private void InitializeNavigation()
     {
+        if (TrackerPreferences.IsManaged)
+        {
+            ImportProfile.Visibility = ConnectionFields.Visibility = Visibility.Collapsed;
+            ProfileHint.Text = "Адрес и ключи переданы Интерцептором. Измените подключение в нём и запустите трекер заново.";
+        }
         bool autoConnect = false;
         try
         {
             if (TrackerPreferences.LoadConnection() is { } saved)
             {
-                Endpoint.Text = saved.Endpoint;
-                ReadKey.Password = saved.ReadKey;
-                ActionKey.Password = saved.ActionKey;
+                if (!TrackerPreferences.IsManaged)
+                    FillConnectionFields(saved);
                 autoConnect = !string.IsNullOrWhiteSpace(saved.Endpoint) && !string.IsNullOrWhiteSpace(saved.ReadKey);
             }
         }
         catch (Exception)
         {
-            CredentialStatus.Text = "Не удалось восстановить сохранённые ключи.";
+            CredentialStatus.Text = TrackerPreferences.IsManaged
+                ? "Проверьте параметры запуска в Интерцепторе."
+                : "Не удалось восстановить сохранённые ключи.";
         }
         LoadCalibrationPreferences();
         gpsTimer.Tick += (_, _) =>
@@ -90,26 +99,98 @@ public partial class MainWindow
             gpsTimer.Stop();
             foreach (int z in mapLoads.Keys.ToArray())
                 CancelMapLoad(z);
-            connection?.Cancel();
-            http?.Dispose();
+            CloseConnection();
         };
     }
 
-    private void Connect(object sender, RoutedEventArgs e) => ConnectToInterceptor(saveCredentials: true);
+    private void FillConnectionFields(SavedConnection settings)
+    {
+        Endpoint.Text = settings.Endpoint;
+        ReadKey.Password = settings.ReadKey;
+        ActionKey.Password = settings.ActionKey;
+    }
+
+    private void OpenConnection(object sender, RoutedEventArgs e) => ConnectionButton.IsChecked = true;
+
+    private void ImportConnection(object sender, RoutedEventArgs e)
+    {
+        if (TrackerPreferences.IsManaged) return;
+        try
+        {
+            var profile = BmToolsProfile.Load();
+            FillConnectionFields(new(profile.BaseAddress, profile.ReadKey, profile.ActionKey));
+            CredentialStatus.Text = profile.ActionKey.Length == 0
+                ? "Профиль для чтения загружен. Нажмите «Подключить»."
+                : "Профиль с ключом действий загружен. Нажмите «Подключить».";
+        }
+        catch (Exception)
+        {
+            CredentialStatus.Text = "Профиль недоступен. В настройках Интерцептора нажмите «Сохранить профиль».";
+        }
+    }
+
+    private void CloseConnection()
+    {
+        connection?.Cancel();
+        connection?.Dispose();
+        connection = null;
+        http?.Dispose();
+        http = null;
+        client = null;
+    }
+
+    private void ClearReadings()
+    {
+        ResetTrialGps();
+        gps = null;
+        telesci = null;
+        gpsDirty = false;
+        Targets.ItemsSource = null;
+        ActionStatus.Text = "";
+        UpdateConsolePresentation();
+        UpdateGpsChoices();
+        UpdateGpsPresentation();
+    }
+
+    private void Disconnect(object sender, RoutedEventArgs e)
+    {
+        if (busy)
+        {
+            CredentialStatus.Text = "Дождитесь завершения операции с телепадом.";
+            return;
+        }
+        CloseConnection();
+        FollowGps.IsChecked = false;
+        ClearReadings();
+        CredentialStatus.Text = "Связь отключена. Автоподключение при запуске сохранено.";
+        DisconnectButton.Visibility = Visibility.Collapsed;
+    }
+
+    private void Connect(object sender, RoutedEventArgs e) =>
+        ConnectToInterceptor(saveCredentials: !TrackerPreferences.IsManaged);
 
     private void ConnectToInterceptor(bool saveCredentials)
     {
         if (busy)
-            return;
-
-        if (!Uri.TryCreate(Endpoint.Text.Trim(), UriKind.Absolute, out var endpoint) ||
-            endpoint.Scheme is not ("http" or "https"))
         {
-            ConnectionStatus.Text = "Укажите адрес InterceptorTGUI.";
+            CredentialStatus.Text = "Дождитесь завершения операции с телепадом.";
             return;
         }
-
-        if (http is not null && http.BaseAddress != endpoint)
+        SavedConnection settings;
+        Uri endpoint;
+        try
+        {
+            settings = TrackerPreferences.IsManaged
+                ? TrackerPreferences.LoadConnection()!
+                : new(Endpoint.Text.Trim(), ReadKey.Password.Trim(), ActionKey.Password.Trim());
+            endpoint = settings.Validate();
+        }
+        catch (InvalidOperationException ex)
+        {
+            CredentialStatus.Text = ex.Message;
+            return;
+        }
+        if (client is null || http?.BaseAddress != endpoint)
         {
             FollowGps.IsChecked = false;
             selectedGpsIdentity = null;
@@ -117,16 +198,8 @@ public partial class MainWindow
             InvalidateCalibration("Выберите консоль теленауки.");
         }
 
-        connection?.Cancel();
-        http?.Dispose();
-        client = null;
-        gps = null;
-        telesci = null;
-        gpsDirty = false;
-        Targets.ItemsSource = null;
-        UpdateGpsChoices();
-        UpdateGpsPresentation();
-
+        CloseConnection();
+        ClearReadings();
         var token = (connection = new CancellationTokenSource()).Token;
         try
         {
@@ -140,29 +213,41 @@ public partial class MainWindow
                 BaseAddress = endpoint,
                 Timeout = Timeout.InfiniteTimeSpan,
             };
-            var current = client = new(http, ReadKey.Password,
-                string.IsNullOrWhiteSpace(ActionKey.Password) ? null : ActionKey.Password);
+            var current = client = new(http, settings.ReadKey,
+                string.IsNullOrWhiteSpace(settings.ActionKey) ? null : settings.ActionKey);
+            CredentialStatus.Text = current.CanSubmitActions ? "Указаны оба ключа." : "Режим чтения. Телепад недоступен.";
             if (saveCredentials)
             {
                 try
                 {
-                    TrackerPreferences.SaveConnection(new(endpoint.AbsoluteUri, ReadKey.Password, ActionKey.Password));
-                    CredentialStatus.Text = "";
+                    TrackerPreferences.SaveConnection(settings with { Endpoint = endpoint.AbsoluteUri });
                 }
                 catch (Exception)
                 {
                     CredentialStatus.Text = "Не удалось сохранить ключи на этом компьютере.";
                 }
             }
-            ConnectionStatus.Text = "Подключение…";
+            DisconnectButton.Visibility = Visibility.Visible;
+            ShowConnection("Подключение…", "TargetBrush");
             _ = Task.Run(() => WatchGps(current, token), token);
             _ = WatchConsole(current, token);
             _ = RefreshLoop(current, token);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            ConnectionStatus.Text = ex.Message;
+            CloseConnection();
+            DisconnectButton.Visibility = Visibility.Collapsed;
+            ShowConnection("Ошибка подключения", "ErrorBrush");
+            CredentialStatus.Text = "Проверьте адрес и ключи Интерцептора.";
         }
+    }
+
+    private void ShowConnection(string status, string color)
+    {
+        ConnectionStatus.Text = status;
+        ConnectionLight.Fill = (Brush)FindResource(color);
+        ConnectButton.Content = connection is null ? "Подключить" : "Переподключить";
+        SetupButton.Visibility = gps?.IsSynchronized == true ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private async Task WatchGps(InterceptorClient current, CancellationToken token)
@@ -205,7 +290,8 @@ public partial class MainWindow
                     ResetTrialGps();
                     UpdateGpsChoices();
                     UpdateGpsPresentation();
-                    ConnectionStatus.Text = ex.Message;
+                    ShowConnection(ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden }
+                        ? "Ключ чтения отклонён" : "Поток GPS недоступен", "ErrorBrush");
                 });
         }
     }
@@ -231,9 +317,12 @@ public partial class MainWindow
             updatingGpsChoices = false;
         }
 
-        ConnectionStatus.Text = gps?.IsSynchronized != true
-            ? "Ожидание данных InterceptorTGUI"
-            : sources.Length == 0 ? "Подключено · GPS не открыт" : $"Подключено · GPS {sources.Length}";
+        if (connection is null)
+            ShowConnection("Нет подключения", "MutedBrush");
+        else if (gps?.IsSynchronized != true)
+            ShowConnection("Ожидание связи…", "TargetBrush");
+        else
+            ShowConnection(sources.Length == 0 ? "Подключено · GPS не открыт" : $"Подключено · GPS {sources.Length}", "AccentBrush");
     }
 
     private DatasetRecord<GpsReading>? SelectedGps() =>
@@ -292,8 +381,15 @@ public partial class MainWindow
                 : MapOverlay.SignalBrush)));
         gpsMarkers = markers.ToArray();
 
+        NoSignals.Text = gps?.IsSynchronized != true
+            ? connection is null ? "Для приёма сигналов GPS подключите Интерцептор." : "Проверьте, что Интерцептор запущен и доступен."
+            : signals.Length > 0 ? "По фильтру ничего не найдено."
+            : reading is null ? "Откройте GPS в игре и выберите приёмник."
+            : reading.Powered != true ? "Включите приёмник в игре."
+            : "Нет сигналов в пределах видимости. Для других секторов включите MAXIMUM.";
         GpsPosition.Text = own is { } position
             ? $"{FormatPosition(position)}{(string.IsNullOrWhiteSpace(reading?.Area) ? "" : $" · {reading.Area}")}"
+            : gps?.IsSynchronized != true ? "Ожидание координат"
             : selectedGpsIdentity is null
                 ? "Откройте GPS в игре."
                 : reading is null ? "Выбранный GPS недоступен." : "Нет координат выбранного GPS.";

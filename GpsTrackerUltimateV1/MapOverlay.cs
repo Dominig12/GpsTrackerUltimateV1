@@ -8,11 +8,11 @@ public sealed record MapMarker(Point3 Point, string Label, Brush Color);
 
 public sealed class MapOverlay : FrameworkElement
 {
-    internal static readonly Brush SignalBrush = FrozenBrush(0x77, 0xDF, 0xC4);
-    internal static readonly Brush SourceBrush = FrozenBrush(0x86, 0xC7, 0xFF);
+    internal static readonly Brush SignalBrush = FrozenBrush(0x52, 0xE2, 0xC2);
+    internal static readonly Brush SourceBrush = FrozenBrush(0x75, 0xAF, 0xFF);
     internal static readonly Brush FollowBrush = FrozenBrush(0xF7, 0xD0, 0x76);
 
-    private static readonly Brush TargetBrush = FrozenBrush(0xF4, 0xB1, 0x76);
+    private static readonly Brush TargetBrush = FrozenBrush(0xF4, 0xBB, 0x69);
     private static readonly Brush LabelBackground = FrozenBrush(0x10, 0x17, 0x20, 0xEC);
     private static readonly Brush PlanBackground = FrozenBrush(0xF7, 0xD0, 0x76, 0x35);
     private static readonly Typeface Font = new("Segoe UI");

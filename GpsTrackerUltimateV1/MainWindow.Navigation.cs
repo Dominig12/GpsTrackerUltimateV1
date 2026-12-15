@@ -389,7 +389,7 @@ public partial class MainWindow
 
         if (!assignments.TryGetValue(Level, out var assignment))
         {
-            MapStatus.Text = $"Z {Level}";
+            MapStatus.Text = $"Z {Level} · Для добавления DMM откройте «Карты»";
             return;
         }
 

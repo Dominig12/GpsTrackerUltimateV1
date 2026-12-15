@@ -60,6 +60,12 @@ public sealed class SpacemanDmmMap : IMapRenderer
     {
         var psi=new ProcessStartInfo(exe){WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
+        // Рендереру карты не нужны ключи Интерцептора, переданные приложению при запуске.
+        foreach (var name in psi.Environment.Keys.Where(key =>
+            key.StartsWith("BM_TOOLS_", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("Interceptor:", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("Interceptor__", StringComparison.OrdinalIgnoreCase)).ToArray())
+            psi.Environment.Remove(name);
         foreach(var arg in args)psi.ArgumentList.Add(arg);
         using var process=Process.Start(psi)??throw new IOException("Cannot start dmm-tools.");
         var stdout=process.StandardOutput.ReadToEndAsync();

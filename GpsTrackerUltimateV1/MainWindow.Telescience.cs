@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -147,6 +149,7 @@ public partial class MainWindow
                 UpdateConsolePresentation();
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             telesci = null;
@@ -253,7 +256,7 @@ public partial class MainWindow
     {
         if (!c.CanSubmitActions)
         {
-            ActionStatus.Text = "Добавьте Action key для подключения к телепаду.";
+            ActionStatus.Text = "Для подключения к телепаду укажите ключ действий в настройках Интерцептора.";
             return;
         }
 
@@ -269,7 +272,7 @@ public partial class MainWindow
                         // An in-flight query may finish after a command starts.
                         if (!busy)
                         {
-                            ActionStatus.Text = "Поиск консоли · " + ex.Message;
+                            ActionStatus.Text = TargetError(ex);
                             Targets.ItemsSource = null;
                         }
                     }
@@ -279,6 +282,16 @@ public partial class MainWindow
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
+
+    private static string TargetError(Exception ex) => "Поиск консоли · " + (ex switch
+    {
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } =>
+            "Проверьте ключ действий в настройках Интерцептора.",
+        HttpRequestException { StatusCode: HttpStatusCode.NotFound } =>
+            "Включите управление действиями в Интерцепторе.",
+        HttpRequestException => "Интерцептор недоступен. Повторяем подключение…",
+        _ => ex.Message
+    });
 
     private async Task FindTargets(InterceptorClient c, CancellationToken ct)
     {
@@ -290,6 +303,8 @@ public partial class MainWindow
         {
             var targets = await c.Actions.GetTargetsAsync(deadline.Token);
             if (ct.IsCancellationRequested || busy) return;
+            if (ActionStatus.Text.StartsWith("Поиск консоли · ", StringComparison.Ordinal))
+                ActionStatus.Text = "";
             var choices = targets.Where(t => t.InterfaceName == "Telesci").Select(t => new ConsoleChoice(t)).ToArray();
             var previous = CurrentTarget;
             var old = Targets.ItemsSource as ConsoleChoice[];
@@ -320,7 +335,7 @@ public partial class MainWindow
         if (busy || client is null || connection is null) return;
         var ct = connection.Token;
         try { await FindTargets(client, ct); }
-        catch (Exception ex) when (!ct.IsCancellationRequested) { ActionStatus.Text = ex.Message; }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { ActionStatus.Text = TargetError(ex); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
