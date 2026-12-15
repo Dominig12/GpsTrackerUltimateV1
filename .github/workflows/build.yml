@@ -51,6 +51,7 @@ jobs:
         run: |
           $zip = 'GpsTrackerUltimateV1-win-x64.zip'
           New-Item -ItemType Directory -Force artifacts/release | Out-Null
+          '{"version":1}' | Set-Content artifacts/app/bm-tools-contract.json -Encoding ascii
           Compress-Archive -Path 'artifacts/app/*' -DestinationPath "artifacts/release/$zip" -CompressionLevel Optimal
           $hash = (Get-FileHash "artifacts/release/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content "artifacts/release/$zip.sha256" -Encoding ascii

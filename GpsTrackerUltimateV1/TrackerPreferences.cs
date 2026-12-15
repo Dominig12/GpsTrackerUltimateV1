@@ -24,6 +24,7 @@ internal static class TrackerPreferences
 
     public static SavedConnection? LoadConnection(string? path = null)
     {
+        if (path is null && LoadManagedConnection() is { } managed) return managed;
         path ??= Path.Combine(DirectoryPath, "connection.dat");
         if (!File.Exists(path)) return null;
         byte[] clear = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
@@ -33,6 +34,12 @@ internal static class TrackerPreferences
 
     public static void SaveConnection(SavedConnection settings, string? path = null)
     {
+        if (path is null && LoadManagedConnection() is { } managed)
+        {
+            if (new Uri(settings.Endpoint) != new Uri(managed.Endpoint) || settings.ReadKey != managed.ReadKey || settings.ActionKey != managed.ActionKey)
+                throw new InvalidOperationException("Connection is managed by InterceptorTGUI.");
+            return;
+        }
         path ??= Path.Combine(DirectoryPath, "connection.dat");
         byte[] clear = JsonSerializer.SerializeToUtf8Bytes(settings);
         try { WriteAtomic(path, ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser)); }
@@ -50,6 +57,20 @@ internal static class TrackerPreferences
 
     public static void SaveCalibrations(IEnumerable<SavedCalibration> settings, string? path = null) =>
         WriteAtomic(path ?? Path.Combine(DirectoryPath, "calibrations.json"), JsonSerializer.SerializeToUtf8Bytes(settings));
+
+    private static SavedConnection? LoadManagedConnection()
+    {
+        if (Environment.GetEnvironmentVariable("BM_TOOLS_MANAGED") != "1") return null;
+        var endpoint = Environment.GetEnvironmentVariable("BM_TOOLS_ENDPOINT") ?? "";
+        var read = Environment.GetEnvironmentVariable("BM_TOOLS_READ_KEY") ?? "";
+        var action = Environment.GetEnvironmentVariable("BM_TOOLS_ACTION_KEY") ?? "";
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var u) || !u.IsLoopback ||
+            u.Scheme is not ("http" or "https") || u.AbsolutePath != "/" || u.Query.Length != 0 ||
+            u.Fragment.Length != 0 || u.UserInfo.Length != 0 || read.Length < 32 ||
+            (action.Length != 0 && (action.Length < 32 || action == read)))
+            throw new InvalidOperationException("Invalid managed connection.");
+        return new(endpoint, read, action);
+    }
 
     private static void WriteAtomic(string path, byte[] bytes)
     {
