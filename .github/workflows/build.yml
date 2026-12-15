@@ -1,5 +1,12 @@
-name: Windows build
-on: [push, pull_request]
+name: Windows build and release
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -20,3 +27,76 @@ jobs:
       - run: dotnet run --project tests/SpacemanMap.Tests/SpacemanMap.Tests.csproj -c Release -- "${{ runner.temp }}/spaceman-fixture"
       - run: dotnet restore GpsTrackerUltimateV1.sln
       - run: dotnet build GpsTrackerUltimateV1.sln -c Release --no-restore
+      - name: Publish self-contained Windows x64 application
+        shell: pwsh
+        run: |
+          dotnet publish 'GpsTrackerUltimateV1/GpsTrackerUltimateV1.csproj' -c Release -r win-x64 --self-contained true -p:Version="1.0.$env:GITHUB_RUN_NUMBER" -o artifacts/app
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
+          if (!(Test-Path 'artifacts/app/GpsTrackerUltimate.exe')) { throw 'Published executable missing' }
+      - name: Bundle pinned SpacemanDMM and license
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath $env:DMM_TOOLS_PATH -Destination 'artifacts/app/dmm-tools.exe'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/SpaceManiac/SpacemanDMM/suite-1.12/LICENSE' -OutFile 'artifacts/app/SpacemanDMM-LICENSE.txt'
+          @(
+            'SpacemanDMM suite-1.12 (unmodified upstream executable, GPL-3.0)'
+            'Copyright SpacemanDMM contributors.'
+            'Upstream binary: https://github.com/SpaceManiac/SpacemanDMM/releases/tag/suite-1.12'
+            'Corresponding upstream source and build files: https://github.com/SpaceManiac/SpacemanDMM/tree/suite-1.12'
+            'Source archive: https://github.com/SpaceManiac/SpacemanDMM/archive/refs/tags/suite-1.12.tar.gz'
+            'License: SpacemanDMM-LICENSE.txt'
+          ) | Set-Content 'artifacts/app/SpacemanDMM-SOURCE.txt' -Encoding utf8
+      - name: Package portable application
+        shell: pwsh
+        run: |
+          $zip = 'GpsTrackerUltimateV1-win-x64.zip'
+          New-Item -ItemType Directory -Force artifacts/release | Out-Null
+          '{"version":1}' | Set-Content artifacts/app/bm-tools-contract.json -Encoding ascii
+          Compress-Archive -Path 'artifacts/app/*' -DestinationPath "artifacts/release/$zip" -CompressionLevel Optimal
+          $hash = (Get-FileHash "artifacts/release/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content "artifacts/release/$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GpsTrackerUltimateV1-win-x64
+          path: artifacts/release/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: GpsTrackerUltimateV1-win-x64
+          path: dist
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="v1.0.${GITHUB_RUN_NUMBER}"
+          zip="GpsTrackerUltimateV1-win-x64.zip"
+          (cd dist && sha256sum --check "$zip.sha256")
+          if gh release view "$tag" --json tagName >/dev/null 2>&1; then
+            actual="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object.sha')"
+            if [[ "$actual" != "$GITHUB_SHA" ]]; then
+              echo "Release tag $tag points to a different commit" >&2
+              exit 1
+            fi
+            assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+            for file in "$zip" "$zip.sha256"; do
+              if ! grep -Fxq "$file" <<< "$assets"; then
+                gh release upload "$tag" "dist/$file"
+              fi
+            done
+          else
+            head="$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')"
+            latest=false
+            if [[ "$head" == "$GITHUB_SHA" ]]; then latest=true; fi
+            gh release create "$tag" "dist/$zip" "dist/$zip.sha256" --target "$GITHUB_SHA" --title "GpsTrackerUltimateV1 $tag" --generate-notes --latest="$latest"
+          fi
