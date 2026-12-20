@@ -239,6 +239,7 @@
                             <StackPanel>
                                 <TextBlock Text="Приёмник" Style="{StaticResource SectionTitle}" Margin="0,2,0,7"/>
                                 <ComboBox x:Name="GpsSources" SelectionChanged="GpsChanged" AutomationProperties.Name="Приёмник GPS"/>
+                                <TextBlock x:Name="GpsDiscovery" Text="Ожидание GPS…" Style="{StaticResource StatusText}" Margin="0,5,0,0"/>
                                 <Border Background="{StaticResource FieldBrush}" CornerRadius="7" Padding="9,7" Margin="0,7,0,4">
                                     <TextBlock x:Name="GpsPosition" Text="Ожидание координат" Style="{StaticResource StatusText}"/>
                                 </Border>
@@ -369,6 +370,7 @@
                                 </DockPanel>
                                 <ComboBox x:Name="Targets" SelectionChanged="TargetChanged" Margin="0,7,0,0"
                                           AutomationProperties.Name="Консоль теленауки"/>
+                                <TextBlock x:Name="ConsoleDiscoveryStatus" Text="Ожидание теленауки…" Style="{StaticResource StatusText}" Margin="0,5,0,0"/>
                                 <TextBlock x:Name="ConsoleStatus" Text="Откройте консоль в игре" Style="{StaticResource StatusText}" Margin="0,5,0,0"/>
                                 <TextBlock Text="Цель телепортации" Style="{StaticResource SectionTitle}" Margin="0,17,0,6"
                                            Foreground="{StaticResource TargetBrush}"/>
@@ -439,3 +441,4 @@
         </Grid>
     </Grid>
 </Window>
+

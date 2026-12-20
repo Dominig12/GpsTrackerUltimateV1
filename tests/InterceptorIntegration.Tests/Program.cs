@@ -16,8 +16,8 @@ var client=new InterceptorClient(http,"read","action");
 using var ct=new CancellationTokenSource(TimeSpan.FromSeconds(30));
 await using(var feed=client.WatchDatasetCacheAsync(DatasetKeys.Gps,ct.Token).GetAsyncEnumerator())
 {
-    var followed = new GpsTrackedTarget(id, isSignal: true, "BEACON");
-    var own = new GpsTrackedTarget(id, isSignal: false, null);
+    var followed = new GpsTrackedTarget(new CapturedWindow(id,1), isSignal: true, "BEACON");
+    var own = new GpsTrackedTarget(new CapturedWindow(id,1), isSignal: false, null);
     Check(await feed.MoveNextAsync()&&!feed.Current.IsSynchronized,"baseline hidden");
     Check(await feed.MoveNextAsync()&&feed.Current.IsSynchronized&&feed.Current.Records.Single().Value.Position==new Coordinates(120,120,5),"GPS baseline");
     Check(followed.Locate(feed.Current.Records.Single()).Position == new Point3(120, 121, 5), "remote GPS selected by unique tag");
@@ -29,6 +29,8 @@ await using(var feed=client.WatchDatasetCacheAsync(DatasetKeys.Gps,ct.Token).Get
     Check(followed.Locate(null).State == GpsTrackingState.SourceUnavailable, "following waits through feed disconnect");
     Check(followed.Locate(moved with { Identity = id with { StreamId = "other" } }).Position is null,
         "following does not jump to another GPS stream");
+    Check(followed.Locate(moved with { Generation = 2 }).State == GpsTrackingState.SourceUnavailable,
+        "reopened GPS generation cannot inherit following");
     Check(followed.Locate(moved with { Value = moved.Value with { Signals = [] } }).State == GpsTrackingState.SignalUnavailable,
         "following waits through a missing beacon");
     Check(followed.Locate(moved).Position == new Point3(167, 168, 9), "following resumes when its beacon is visible again");
@@ -73,6 +75,59 @@ handler.RejectNext=true;
 try{await workflow.ConfigureAsync(aim,ct.Token);throw new Exception("Rejected command accepted");}
 catch(InvalidOperationException){}
 Check(handler.Posts.Count==7&&handler.Posts.Last()=="setSector","rejected action not retried");
+// Full identity is required even if two windows share a TGUI slot and stream ID.
+var otherId = id with { SessionId = "other-session" };
+var first = new CapturedWindow(id, 1);
+var second = new CapturedWindow(otherId, 1);
+var reopened = new CapturedWindow(id, 2);
+var selection = new WindowSelection();
+selection.Reconcile([first, second], true);
+Check(selection.Selected is null, "multiple initial windows require explicit selection");
+selection.Choose(first);
+selection.Reconcile([second, first], true);
+Check(selection.Selected == first, "list reorder keeps selected window");
+selection.Reconcile([], false);
+Check(selection.Selected == first, "temporary unsynchronized feed retains selection");
+selection.Reconcile([second, reopened], true);
+Check(selection.Selected is null, "new generation invalidates selection without fallback");
+selection.Reconcile([second], true);
+Check(selection.Selected is null, "remaining neighbor is not automatically chosen");
+selection.Reset();
+selection.Reconcile([second], true);
+Check(selection.Selected == second, "first single window is selected automatically");
+
+var consoleA = new DatasetRecord<TelescienceReading>("research","telescience",1,id,1,1,null,handler.Reading);
+var consoleB = consoleA with { Identity = otherId };
+var targetA = target with { WindowKey = "same-slot" };
+var targetB = targetA with { Identity = otherId };
+Check(first.Find(new[] { consoleB, consoleA }) == consoleA, "selected console matches correct dataset");
+Check(first.Find(new[] { consoleB, consoleA with { Generation = 2 } }) is null, "stale console generation ignored");
+var allChoices = ConsoleDiscovery.Choices([consoleA, consoleB], [targetA, targetB]);
+Check(allChoices.Length == 2 && allChoices[0].Label != allChoices[1].Label, "same-slot consoles remain distinguishable");
+var readOnly = ConsoleDiscovery.Choices([consoleA, consoleB], [targetB]);
+Check(readOnly.Length == 2 && readOnly.Single(c => c.Window == first).Label.Contains("только чтение"), "readable console listed without listener");
+Check(first.FindAction([targetB, targetA with { Generation = 2 }], "Telesci") is null, "old generation cannot receive commands");
+Check(second.FindAction([targetA, targetB], "Telesci") == targetB, "actions route to selected console");
+
+var endpoint = new Uri("http://127.0.0.1:5000/");
+Check(ConsoleCalibrationKey.From(endpoint, first) != ConsoleCalibrationKey.From(endpoint, second), "calibration isolated between same-slot streams");
+Check(ConsoleCalibrationKey.From(endpoint, first) != ConsoleCalibrationKey.From(endpoint, reopened), "calibration isolated between generations");
+string[] vars = ["BM_TOOLS_MANAGED", "BM_TOOLS_ENDPOINT", "BM_TOOLS_READ_KEY", "BM_TOOLS_ACTION_KEY"];
+var original = vars.ToDictionary(k=>k,Environment.GetEnvironmentVariable);
+try
+{
+    Environment.SetEnvironmentVariable(vars[0], "1");
+    Environment.SetEnvironmentVariable(vars[1], endpoint.AbsoluteUri);
+    Environment.SetEnvironmentVariable(vars[2], new string('r',32));
+    Environment.SetEnvironmentVariable(vars[3], new string('a',32));
+    var provisioned = TrackerPreferences.LoadConnection()!;
+    Check(provisioned.Endpoint == endpoint.AbsoluteUri && provisioned.ActionKey.Length == 32, "managed launch automatically provisions credentials");
+    try { TrackerPreferences.SaveConnection(provisioned); throw new Exception("Managed credentials persisted."); }
+    catch (InvalidOperationException) { }
+    Environment.SetEnvironmentVariable(vars[3], null);
+    Check(TrackerPreferences.LoadConnection()!.ActionKey == "", "managed read-only launch supported");
+}
+finally { foreach(var pair in original) Environment.SetEnvironmentVariable(pair.Key,pair.Value); }
 Console.WriteLine("Interceptor integration checks passed.");
 
 sealed class Fixture(StreamIdentity id):HttpMessageHandler
@@ -124,3 +179,4 @@ sealed class Fixture(StreamIdentity id):HttpMessageHandler
         throw new Exception("Unexpected route "+path);
     }
 }
+

@@ -21,14 +21,16 @@ public partial class MainWindow
     private HttpClient? http;
     private InterceptorClient? client;
     private DatasetCacheView<GpsReading>? gps;
-    private StreamIdentity? selectedGpsIdentity;
+    private readonly WindowSelection gpsSelection = new();
+    private string? gpsFeedError;
+    private bool? gpsAllowed, telesciAllowed;
     private GpsTrackedTarget? trackedGps;
     private Point3? lastFollow;
     private MapMarker[] gpsMarkers = [];
     private bool gpsDirty;
     private bool updatingGpsChoices;
 
-    private sealed record GpsSource(StreamIdentity Identity, string Label)
+    private sealed record GpsSource(CapturedWindow Window, string Label)
     {
         public override string ToString() => Label;
     }
@@ -75,7 +77,7 @@ public partial class MainWindow
         {
             CredentialStatus.Text = TrackerPreferences.IsManaged
                 ? "Проверьте параметры запуска в Интерцепторе."
-                : "Не удалось восстановить сохранённые ключи.";
+                : "Не удалось восстановить сохранённые ключи. Импортируйте профиль или введите их вручную.";
         }
         LoadCalibrationPreferences();
         gpsTimer.Tick += (_, _) =>
@@ -141,13 +143,15 @@ public partial class MainWindow
 
     private void ClearReadings()
     {
-        ResetTrialGps();
         gps = null;
-        telesci = null;
+        gpsFeedError = null;
+        gpsAllowed = telesciAllowed = null;
         gpsDirty = false;
-        Targets.ItemsSource = null;
-        ActionStatus.Text = "";
-        UpdateConsolePresentation();
+        gpsSelection.Reset();
+        FollowGps.IsChecked = false;
+        trackedGps = null;
+        lastFollow = null;
+        ClearConsoleConnection();
         UpdateGpsChoices();
         UpdateGpsPresentation();
     }
@@ -190,14 +194,6 @@ public partial class MainWindow
             CredentialStatus.Text = ex.Message;
             return;
         }
-        if (client is null || http?.BaseAddress != endpoint)
-        {
-            FollowGps.IsChecked = false;
-            selectedGpsIdentity = null;
-            calibrationConsole = null;
-            InvalidateCalibration("Выберите консоль теленауки.");
-        }
-
         CloseConnection();
         ClearReadings();
         var token = (connection = new CancellationTokenSource()).Token;
@@ -211,11 +207,11 @@ public partial class MainWindow
             })
             {
                 BaseAddress = endpoint,
-                Timeout = Timeout.InfiniteTimeSpan,
+                Timeout = TimeSpan.FromSeconds(15),
             };
             var current = client = new(http, settings.ReadKey,
                 string.IsNullOrWhiteSpace(settings.ActionKey) ? null : settings.ActionKey);
-            CredentialStatus.Text = current.CanSubmitActions ? "Указаны оба ключа." : "Режим чтения. Телепад недоступен.";
+            CredentialStatus.Text = current.CanSubmitActions ? "Ключи переданы. Проверяем доступ к управлению." : "Режим чтения. GPS и теленаука доступны без команд управления.";
             if (saveCredentials)
             {
                 try
@@ -232,6 +228,7 @@ public partial class MainWindow
             _ = Task.Run(() => WatchGps(current, token), token);
             _ = WatchConsole(current, token);
             _ = RefreshLoop(current, token);
+            _ = WatchPermissions(current, token);
         }
         catch (Exception)
         {
@@ -247,7 +244,7 @@ public partial class MainWindow
         ConnectionStatus.Text = status;
         ConnectionLight.Fill = (Brush)FindResource(color);
         ConnectButton.Content = connection is null ? "Подключить" : "Переподключить";
-        SetupButton.Visibility = gps?.IsSynchronized == true ? Visibility.Collapsed : Visibility.Visible;
+        SetupButton.Visibility = gps?.IsSynchronized == true || telesci?.IsSynchronized == true ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private async Task WatchGps(InterceptorClient current, CancellationToken token)
@@ -265,6 +262,7 @@ public partial class MainWindow
                     if (token.IsCancellationRequested)
                         return;
                     gps = view;
+                    gpsFeedError = null;
                     gpsDirty = view.IsSynchronized;
                     if (!view.IsSynchronized)
                     {
@@ -286,67 +284,130 @@ public partial class MainWindow
                     if (token.IsCancellationRequested)
                         return;
                     gps = null;
+                    gpsFeedError = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden }
+                        ? "ReadKey отклонён" : "поток GPS недоступен";
                     gpsDirty = false;
                     ResetTrialGps();
                     UpdateGpsChoices();
                     UpdateGpsPresentation();
-                    ShowConnection(ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden }
-                        ? "Ключ чтения отклонён" : "Поток GPS недоступен", "ErrorBrush");
+
                 });
         }
     }
 
+    private async Task WatchPermissions(InterceptorClient current, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                try
+                {
+                    var catalog = await current.GetCatalogAsync(deadline.Token);
+                    if (ct.IsCancellationRequested || client != current) return;
+                    gpsAllowed = catalog.FirstOrDefault(c => c.InterfaceName == "Gps")?.Enabled ?? false;
+                    telesciAllowed = catalog.FirstOrDefault(c => c.InterfaceName == "Telesci")?.Enabled ?? false;
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    if (client != current) return;
+                    // Catalog diagnostics are optional; do not interrupt a working data feed.
+                    gpsAllowed = telesciAllowed = null;
+                }
+                if (ct.IsCancellationRequested || client != current) return;
+                UpdateGpsChoices();
+                UpdateConsoleChoices();
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            }
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { }
+    }
+
+    private void UpdateConnectionIndicator()
+    {
+        if (connection is null)
+        {
+            ShowConnection("Нет подключения", "MutedBrush");
+            return;
+        }
+        bool gpsReady = gps?.IsSynchronized == true;
+        bool consoleReady = telesci?.IsSynchronized == true;
+        if (!gpsReady && !consoleReady && (gpsFeedError is not null || consoleFeedError is not null))
+        {
+            ShowConnection(gpsFeedError ?? consoleFeedError!, "ErrorBrush");
+            return;
+        }
+        if (!gpsReady && !consoleReady)
+        {
+            ShowConnection("Ожидание связи…", "TargetBrush");
+            return;
+        }
+        string gpsText = gpsReady ? gps!.Records.Count.ToString() : gpsFeedError ?? "ожидание";
+        string consoleText = consoleReady ? telesci!.Records.Count.ToString() : consoleFeedError ?? "ожидание";
+        ShowConnection($"GPS: {gpsText} · Telesci: {consoleText}", "AccentBrush");
+    }
+
     private void UpdateGpsChoices()
     {
-        GpsSource[] sources = gps?.IsSynchronized == true
-            ? gps.Records.Select(r => new GpsSource(r.Identity,
-                $"{r.Value.Tag ?? "GPS"} · {r.Identity.SourceId} / {r.Identity.StreamId}")).ToArray()
+        bool synchronized = gps?.IsSynchronized == true;
+        GpsSource[] sources = synchronized
+            ? gps!.Records.Select(r => new GpsSource(CapturedWindow.From(r),
+                $"{r.Value.Tag ?? "GPS"} · {(r.Value.Powered == true ? "включён" : "выключен")} · {CapturedWindow.From(r).Label}"))
+                .OrderBy(x => x.Window.Identity.SourceId, StringComparer.Ordinal)
+                .ThenBy(x => x.Window.Identity.SessionId, StringComparer.Ordinal)
+                .ThenBy(x => x.Window.Identity.StreamId, StringComparer.Ordinal)
+                .ThenBy(x => x.Window.Generation).ToArray()
             : [];
-        selectedGpsIdentity ??= sources.FirstOrDefault()?.Identity;
-
+        var previous = gpsSelection.Selected;
+        gpsSelection.Reconcile(sources.Select(s => s.Window), synchronized);
+        bool changed = previous != gpsSelection.Selected;
         updatingGpsChoices = true;
         try
         {
             if (GpsSources.ItemsSource is not GpsSource[] old || !old.SequenceEqual(sources))
                 GpsSources.ItemsSource = sources;
             if (GpsSources.ItemsSource is GpsSource[] displayed)
-                GpsSources.SelectedItem = displayed.FirstOrDefault(r => r.Identity == selectedGpsIdentity);
+                GpsSources.SelectedItem = displayed.FirstOrDefault(r => r.Window == gpsSelection.Selected);
+            if (changed) Signals.SelectedItem = null;
         }
-        finally
-        {
-            updatingGpsChoices = false;
-        }
+        finally { updatingGpsChoices = false; }
 
-        if (connection is null)
-            ShowConnection("Нет подключения", "MutedBrush");
-        else if (gps?.IsSynchronized != true)
-            ShowConnection("Ожидание связи…", "TargetBrush");
-        else
-            ShowConnection(sources.Length == 0 ? "Подключено · GPS не открыт" : $"Подключено · GPS {sources.Length}", "AccentBrush");
+        if (changed)
+        {
+            ResetTrialGps();
+            trackedGps = null;
+            lastFollow = null;
+            if (previous is not null) FollowGps.IsChecked = false;
+        }
+        GpsDiscovery.Text = gpsFeedError ?? (gpsAllowed == false && sources.Length == 0
+            ? "Модуль Gps отключён. Включите его в настройках Интерцептора."
+            : synchronized
+            ? sources.Length == 0 ? "Откройте GPS в игре."
+                : gpsSelection.Selected is null ? $"Приёмников: {sources.Length}. Выберите нужный."
+                : $"Приёмников: {sources.Length}."
+            : "Ожидание GPS…");
+        UpdateConnectionIndicator();
     }
 
     private DatasetRecord<GpsReading>? SelectedGps() =>
-        selectedGpsIdentity is not null && gps?.IsSynchronized == true
-            ? gps.Records.FirstOrDefault(x => x.Identity == selectedGpsIdentity)
+        gpsSelection.Selected is { } window && gps?.IsSynchronized == true
+            ? window.Find(gps.Records)
             : null;
 
     private void GpsChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!ready || updatingGpsChoices || GpsSources.SelectedItem is not GpsSource selectedSource)
             return;
-        selectedGpsIdentity = selectedSource.Identity;
+        gpsSelection.Choose(selectedSource.Window);
         updatingGpsChoices = true;
-        try
-        {
-            Signals.SelectedItem = null;
-        }
-        finally
-        {
-            updatingGpsChoices = false;
-        }
-
+        try { Signals.SelectedItem = null; }
+        finally { updatingGpsChoices = false; }
+        ResetTrialGps();
         trackedGps = null;
         lastFollow = null;
+        UpdateGpsChoices();
         UpdateGpsPresentation();
     }
 
@@ -390,7 +451,7 @@ public partial class MainWindow
         GpsPosition.Text = own is { } position
             ? $"{FormatPosition(position)}{(string.IsNullOrWhiteSpace(reading?.Area) ? "" : $" · {reading.Area}")}"
             : gps?.IsSynchronized != true ? "Ожидание координат"
-            : selectedGpsIdentity is null
+            : gpsSelection.Selected is null
                 ? "Откройте GPS в игре."
                 : reading is null ? "Выбранный GPS недоступен." : "Нет координат выбранного GPS.";
         DrawMarkers();
@@ -460,10 +521,10 @@ public partial class MainWindow
             return null;
         }
 
-        if (trackedGps is null && selectedGpsIdentity is { } identity)
+        if (trackedGps is null && gpsSelection.Selected is { } window)
         {
             var signal = Signals.SelectedItem as SignalChoice;
-            trackedGps = new(identity, signal is not null, signal?.Tag);
+            trackedGps = new(window, signal is not null, signal?.Tag);
         }
 
         var (state, position) = trackedGps?.Locate(source) ?? (GpsTrackingState.SourceUnavailable, null);
@@ -537,3 +598,4 @@ public partial class MainWindow
 
     private static string FormatPosition(Point3 point) => $"{point.X}, {point.Y} · Z {point.Z}";
 }
+

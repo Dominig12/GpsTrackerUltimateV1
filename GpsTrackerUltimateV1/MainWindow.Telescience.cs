@@ -19,26 +19,46 @@ public partial class MainWindow
     private Point3? calibrationOrigin;
     private Aim? trialAim;
     private CalibrationPlan? jumpPlan;
-    private ActionTarget? planTarget;
+    private CapturedWindow? planTarget;
     private DatasetRecord<GpsReading>? trialGpsStart;
     private long planVersion;
     private bool recalibrationReported;
     private string? previewPowers;
     private bool refreshingTargets, updatingTargets;
-    private ActionTarget? observedConsole;
+    private CapturedWindow? observedConsole;
+    private readonly WindowSelection consoleSelection = new();
+    private ActionTarget[] actionTargets = [];
+    private string? consoleFeedError, actionDiscoveryError;
     private ConsoleCalibrationKey? calibrationConsole;
     private Dictionary<ConsoleCalibrationKey, SavedCalibration> savedCalibrations = [];
     private bool restoringCalibration, calibrationStorageFailed;
 
-    private sealed record ConsoleChoice(ActionTarget Target)
-    {
-        public override string ToString() => $"{Target.Identity.SourceId} / {Target.WindowKey}";
-    }
+    private CapturedWindow? CurrentConsole => consoleSelection.Selected;
 
-    private ActionTarget? CurrentTarget => (Targets?.SelectedItem as ConsoleChoice)?.Target;
+    private ActionTarget? CurrentTarget => CurrentRecord() is not null && CurrentConsole is { } window
+        ? window.FindAction(actionTargets, "Telesci")
+        : null;
 
     private static bool SameTarget(ActionTarget? first, ActionTarget? second) =>
         first?.Identity == second?.Identity && first?.Generation == second?.Generation;
+
+    private void ClearConsoleConnection()
+    {
+        telesci = null;
+        consoleFeedError = actionDiscoveryError = null;
+        actionTargets = [];
+        consoleSelection.Reset();
+        observedConsole = null;
+        calibrationConsole = null;
+        recalibrationReported = false;
+        updatingTargets = true;
+        try { Targets.ItemsSource = null; }
+        finally { updatingTargets = false; }
+        ActionStatus.Text = "";
+        InvalidateCalibration("Выберите консоль теленауки.");
+        UpdateConsoleChoices();
+        UpdateConsolePresentation();
+    }
 
     private static Point3 Parse(string value)
     {
@@ -145,24 +165,33 @@ public partial class MainWindow
             await foreach (var view in current.WatchDatasetCacheAsync(DatasetKeys.Telescience, ct))
             {
                 if (ct.IsCancellationRequested) return;
+                bool lost = telesci?.IsSynchronized == true && !view.IsSynchronized;
                 telesci = view;
+                consoleFeedError = null;
+                if (lost) ClearPlan();
+                UpdateConsoleChoices();
                 UpdateConsolePresentation();
+                UpdateConnectionIndicator();
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             telesci = null;
-            QueuePreview();
-            ConsoleStatus.Text = ex.Message;
+            consoleFeedError = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden }
+                ? "ReadKey отклонён" : "поток теленауки недоступен";
+            actionTargets = [];
+            ClearPlan();
+            UpdateConsoleChoices();
+            UpdateConsolePresentation();
+            UpdateConnectionIndicator();
         }
     }
 
     private DatasetRecord<TelescienceReading>? CurrentRecord()
     {
-        var target = CurrentTarget;
-        return target is not null && telesci?.IsSynchronized == true
-            ? telesci.Records.FirstOrDefault(r => r.Identity == target.Identity && r.Generation == target.Generation)
+        return CurrentConsole is { } window && telesci?.IsSynchronized == true
+            ? window.Find(telesci.Records)
             : null;
     }
 
@@ -216,7 +245,9 @@ public partial class MainWindow
         var data = CurrentReading();
         ConsoleStatus.Text = data is null
             ? "Откройте игровую консоль теленауки и выберите её."
-            : $"Азимут {data.BearingDegrees}° · угол {data.ElevationDegrees}° · Z {data.Sector}\n{string.Join(" ", data.Messages ?? [])}";
+            : $"Азимут {data.BearingDegrees}° · угол {data.ElevationDegrees}° · Z {data.Sector}\n" +
+              $"Кристаллы: {data.Crystals?.ToString() ?? "—"} · {(CanWriteConsole() ? "Управление доступно" : "Только чтение")}\n" +
+              string.Join(" ", data.Messages ?? []);
         if (data is null)
         {
             previewPowers = null;
@@ -256,7 +287,7 @@ public partial class MainWindow
     {
         if (!c.CanSubmitActions)
         {
-            ActionStatus.Text = "Для подключения к телепаду укажите ключ действий в настройках Интерцептора.";
+            UpdateConsoleChoices();
             return;
         }
 
@@ -264,106 +295,117 @@ public partial class MainWindow
         {
             while (!ct.IsCancellationRequested)
             {
-                if (!busy)
-                {
-                    try { await FindTargets(c, ct); }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        // An in-flight query may finish after a command starts.
-                        if (!busy)
-                        {
-                            ActionStatus.Text = TargetError(ex);
-                            Targets.ItemsSource = null;
-                        }
-                    }
-                }
+                await FindTargets(c, ct);
                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    private static string TargetError(Exception ex) => "Поиск консоли · " + (ex switch
+    private static string TargetError(Exception ex) => ex switch
     {
         HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } =>
-            "Проверьте ключ действий в настройках Интерцептора.",
+            "ActionKey отклонён. Проверьте ключ действий.",
         HttpRequestException { StatusCode: HttpStatusCode.NotFound } =>
-            "Включите управление действиями в Интерцепторе.",
-        HttpRequestException => "Интерцептор недоступен. Повторяем подключение…",
-        _ => ex.Message
-    });
+            "Канал действий отключён. Включите управление в Интерцепторе.",
+        OperationCanceledException => "Интерцептор не ответил на запрос списка команд.",
+        HttpRequestException => "Канал действий недоступен. Повторяем подключение…",
+        _ => "Не удалось получить список доступных команд."
+    };
 
     private async Task FindTargets(InterceptorClient c, CancellationToken ct)
     {
-        if (!c.CanSubmitActions || refreshingTargets) return;
+        if (!c.CanSubmitActions)
+        {
+            UpdateConsoleChoices();
+            return;
+        }
+        if (refreshingTargets) return;
         refreshingTargets = true;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
             var targets = await c.Actions.GetTargetsAsync(deadline.Token);
-            if (ct.IsCancellationRequested || busy) return;
-            if (ActionStatus.Text.StartsWith("Поиск консоли · ", StringComparison.Ordinal))
-                ActionStatus.Text = "";
-            var choices = targets.Where(t => t.InterfaceName == "Telesci").Select(t => new ConsoleChoice(t)).ToArray();
-            var previous = CurrentTarget;
-            var old = Targets.ItemsSource as ConsoleChoice[];
-            if (old is not null && old.Length == choices.Length &&
-                old.Zip(choices).All(x => SameTarget(x.First.Target, x.Second.Target) &&
-                    x.First.Target.Actions.SequenceEqual(x.Second.Target.Actions)))
-                return;
-
-            updatingTargets = true;
-            try
-            {
-                Targets.ItemsSource = choices;
-                Targets.SelectedItem = choices.FirstOrDefault(x => SameTarget(x.Target, previous)) ??
-                    (choices.Length == 1 ? choices[0] : null);
-            }
-            finally { updatingTargets = false; }
-            ApplyTargetSelection();
+            if (ct.IsCancellationRequested || client != c) return;
+            var prior = CurrentTarget;
+            actionTargets = targets.Where(t => t.InterfaceName == "Telesci").ToArray();
+            actionDiscoveryError = null;
+            UpdateConsoleChoices();
+            UpdateConsolePresentation();
+            var current = CurrentTarget;
+            if (!SameTarget(prior, current) ||
+                (prior is not null && current is not null && !prior.Actions.SequenceEqual(current.Actions)))
+                QueuePreview();
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            throw new TimeoutException("Interceptor не ответил на запрос списка консолей.");
+            if (client != c) return;
+            actionTargets = [];
+            actionDiscoveryError = TargetError(ex);
+            UpdateConsoleChoices();
+            UpdateConsolePresentation();
         }
+        catch (Exception) when (ct.IsCancellationRequested) { }
         finally { refreshingTargets = false; }
+    }
+
+    private void UpdateConsoleChoices()
+    {
+        bool synchronized = telesci?.IsSynchronized == true;
+        var choices = synchronized ? ConsoleDiscovery.Choices(telesci!.Records, actionTargets) : [];
+        var previous = CurrentConsole;
+        consoleSelection.Reconcile(choices.Select(c => c.Window), synchronized);
+        updatingTargets = true;
+        bool listChanged;
+        try
+        {
+            listChanged = Targets.ItemsSource is not ConsoleWindowChoice[] old || !old.SequenceEqual(choices);
+            if (listChanged) Targets.ItemsSource = choices;
+            if (Targets.ItemsSource is ConsoleWindowChoice[] displayed)
+                Targets.SelectedItem = displayed.FirstOrDefault(c => c.Window == CurrentConsole);
+        }
+        finally { updatingTargets = false; }
+        if (previous != CurrentConsole || observedConsole != CurrentConsole) ApplyTargetSelection();
+        else if (listChanged) QueuePreview();
+
+        string access = client is null ? "" : !client.CanSubmitActions
+            ? " Только чтение: для команд запустите трекер с доступом к действиям."
+            : actionDiscoveryError is not null ? " " + actionDiscoveryError
+            : CurrentConsole is not null && CurrentTarget is null ? " У выбранного окна нет активного слушателя действий."
+            : "";
+        ConsoleDiscoveryStatus.Text = consoleFeedError ?? (telesciAllowed == false && choices.Length == 0
+            ? "Модуль Telesci отключён. Включите его в настройках Интерцептора."
+            : synchronized ? choices.Length == 0 ? "Откройте консоль в игре." :
+                $"Консолей: {choices.Length}." + (CurrentConsole is null ? " Выберите нужную." : "")
+            : "Ожидание теленауки…") + access;
     }
 
     private async void RefreshTargets(object s, RoutedEventArgs e)
     {
-        if (busy || client is null || connection is null) return;
-        var ct = connection.Token;
-        try { await FindTargets(client, ct); }
-        catch (Exception ex) when (!ct.IsCancellationRequested) { ActionStatus.Text = TargetError(ex); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        if (client is null || connection is null) return;
+        await FindTargets(client, connection.Token);
     }
 
     private void TargetChanged(object s, SelectionChangedEventArgs e)
     {
-        if (!updatingTargets) ApplyTargetSelection();
+        if (!ready || updatingTargets || Targets.SelectedItem is not ConsoleWindowChoice choice) return;
+        consoleSelection.Choose(choice.Window);
+        ApplyTargetSelection();
+        UpdateConsoleChoices();
     }
 
     private void ApplyTargetSelection()
     {
-        var target = CurrentTarget;
-        var key = ConsoleCalibrationKey.From(http?.BaseAddress, target);
-        if (target is not null && !SameTarget(target, observedConsole))
+        var window = CurrentConsole;
+        if (window != observedConsole)
         {
-            observedConsole = target;
+            observedConsole = window;
             recalibrationReported = false;
-        }
-        if (target is not null && key != calibrationConsole)
-        {
-            InvalidateCalibration("Откалибруйте выбранную консоль.");
-            recalibrationReported = false;
-            calibrationConsole = key;
-        }
-        else if (target is not null && planTarget is not null && !SameTarget(target, planTarget))
-        {
-            planVersion++;
-            planTarget = target;
-            ResetTrialGps();
+            calibrationConsole = ConsoleCalibrationKey.From(http?.BaseAddress, window);
+            InvalidateCalibration(window is null
+                ? "Выберите консоль теленауки."
+                : "Откалибруйте выбранную консоль.");
         }
         if (ConsoleStatus is not null) UpdateConsolePresentation();
         QueuePreview();
@@ -373,7 +415,7 @@ public partial class MainWindow
     {
         if (ready && !restoringCalibration)
         {
-            if (CurrentTarget is not null || calibrationOrigin is not null) ForgetCurrentCalibration();
+            if (CurrentConsole is not null || calibrationOrigin is not null) ForgetCurrentCalibration();
             InvalidateCalibration("Подтвердите координаты телепада.");
         }
     }
@@ -457,7 +499,7 @@ public partial class MainWindow
     private void ShowLandingStep(Aim aim, Point3 origin)
     {
         trialAim = aim;
-        planTarget = CurrentTarget;
+        planTarget = CurrentConsole;
         RememberTrialGps(origin);
         PlanStatus.Text = FormatAim(aim);
         if (jumpPlan is { } plan)
@@ -476,7 +518,7 @@ public partial class MainWindow
 
     private void CaptureLanding(object sender, RoutedEventArgs e)
     {
-        if (trialAim is not { } aim || !SameTarget(planTarget, CurrentTarget)) return;
+        if (trialAim is not { } aim || planTarget != CurrentConsole) return;
         if (trialGpsStart is not { } baseline)
         {
             CalibrationStatus.Text = "Выберите GPS на площадке до пробы или введите попадание вручную.";
@@ -515,7 +557,7 @@ public partial class MainWindow
         PlanTrialButton.IsEnabled = false;
         try
         {
-            var chosen = CurrentTarget;
+            var chosen = CurrentConsole;
             var reading = CurrentReading();
             if (reading?.TelepadLinked != true)
                 throw new InvalidOperationException("Выберите подключённую консоль с телепадом.");
@@ -528,7 +570,7 @@ public partial class MainWindow
             PlanStatus.Text = "Расчёт пробного прыжка…";
             var plan = await Task.Run(() => TelepadMath.PlanCalibration(origin, width, height, powers, sector));
             if (revision != planVersion) return;
-            if (!SameTarget(chosen, CurrentTarget) || CurrentReading() is not { TelepadLinked: true } latest ||
+            if (chosen != CurrentConsole || CurrentReading() is not { TelepadLinked: true } latest ||
                 !AvailablePowers(latest).SequenceEqual(powers))
                 throw new InvalidOperationException("Консоль или доступная мощность изменились. Подготовьте пробу заново.");
             if (plan is null)
@@ -560,7 +602,7 @@ public partial class MainWindow
         if (busy || calibrationOrigin is not { } origin || trialAim is not { } aim) return;
         try
         {
-            if (CurrentReading()?.TelepadLinked != true || !SameTarget(planTarget, CurrentTarget))
+            if (CurrentReading()?.TelepadLinked != true || planTarget != CurrentConsole)
                 throw new InvalidOperationException("Выберите подключённую консоль с телепадом.");
             var landing = TelepadMath.ParseTrialLanding(Landing.Text, aim.Sector);
             var landingMap = sectors.GetValueOrDefault(landing.Z);
@@ -630,7 +672,7 @@ public partial class MainWindow
 
     private async void WriteTrial(object s, RoutedEventArgs e)
     {
-        if (trialAim is not { } aim || calibrationOrigin is not { } origin || !SameTarget(planTarget, CurrentTarget)) return;
+        if (trialAim is not { } aim || calibrationOrigin is not { } origin || planTarget != CurrentConsole) return;
         long revision = planVersion;
         await RunConsoleOperation(
             () => planVersion == revision && trialAim == aim,
@@ -702,11 +744,12 @@ public partial class MainWindow
     {
         if (busy) return;
         busy = true;
+        Targets.IsEnabled = GpsSources.IsEnabled = false;
         QueuePreview();
         try
         {
             var interceptor = client ?? throw new InvalidOperationException("Подключите Interceptor.");
-            var target = CurrentTarget ?? throw new InvalidOperationException("Выберите игровую консоль.");
+            var target = CurrentTarget ?? throw new InvalidOperationException("Выберите консоль с доступом к управлению в Интерцепторе.");
             var ct = connection!.Token;
             void Verify()
             {
@@ -725,6 +768,7 @@ public partial class MainWindow
         finally
         {
             busy = false;
+            Targets.IsEnabled = GpsSources.IsEnabled = true;
             QueuePreview();
         }
     }
@@ -758,3 +802,4 @@ public partial class MainWindow
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
     }
 }
+

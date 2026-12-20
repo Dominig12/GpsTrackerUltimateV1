@@ -1,7 +1,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Interceptor.Core.Actions;
+using BmTools;
 
 namespace GpsTrackerUltimateV1;
 
@@ -18,17 +18,17 @@ internal sealed record SavedConnection(string Endpoint, string ReadKey, string A
             throw new InvalidOperationException("Укажите локальный HTTP(S) адрес Интерцептора без пути.");
         if (!ValidKey(ReadKey))
             throw new InvalidOperationException("Укажите ключ чтения длиной от 32 символов.");
-        if (ActionKey.Length > 0 && (!ValidKey(ActionKey) || ActionKey == ReadKey))
+        if (ActionKey is null || (ActionKey.Length > 0 && (!ValidKey(ActionKey) || ActionKey == ReadKey)))
             throw new InvalidOperationException("Проверьте ключ действий или оставьте поле пустым для чтения.");
         return uri;
     }
 }
 
-internal sealed record ConsoleCalibrationKey(string Endpoint, string SourceId, string SessionId, string WindowKey)
+internal sealed record ConsoleCalibrationKey(string Endpoint, string SourceId, string SessionId, string StreamId, long Generation)
 {
-    public static ConsoleCalibrationKey? From(Uri? endpoint, ActionTarget? target) =>
-        endpoint is not null && target is { InterfaceName: "Telesci" } && !string.IsNullOrWhiteSpace(target.WindowKey)
-            ? new(endpoint.AbsoluteUri, target.Identity.SourceId, target.Identity.SessionId, target.WindowKey)
+    public static ConsoleCalibrationKey? From(Uri? endpoint, CapturedWindow? window) =>
+        endpoint is not null && window is not null
+            ? new(endpoint.AbsoluteUri, window.Identity.SourceId, window.Identity.SessionId, window.Identity.StreamId, window.Generation)
             : null;
 }
 
@@ -51,9 +51,17 @@ internal static class TrackerPreferences
             managed.Validate();
             return managed;
         }
-        if (path is null && LoadManagedConnection() is { } managed) return managed;
+        bool useProfile = path is null;
         path ??= Path.Combine(DirectoryPath, "connection.dat");
-        if (!File.Exists(path)) return null;
+        if (!File.Exists(path))
+        {
+            if (useProfile && BmToolsProfile.Exists)
+            {
+                var profile = BmToolsProfile.Load();
+                return new(profile.BaseAddress, profile.ReadKey, profile.ActionKey);
+            }
+            return null;
+        }
         byte[] clear = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
         try { return JsonSerializer.Deserialize<SavedConnection>(clear); }
         finally { CryptographicOperations.ZeroMemory(clear); }
@@ -63,12 +71,6 @@ internal static class TrackerPreferences
     {
         if (path is null && IsManaged)
             throw new InvalidOperationException("Подключением управляет Интерцептор.");
-        if (path is null && LoadManagedConnection() is { } managed)
-        {
-            if (new Uri(settings.Endpoint) != new Uri(managed.Endpoint) || settings.ReadKey != managed.ReadKey || settings.ActionKey != managed.ActionKey)
-                throw new InvalidOperationException("Connection is managed by InterceptorTGUI.");
-            return;
-        }
         path ??= Path.Combine(DirectoryPath, "connection.dat");
         byte[] clear = JsonSerializer.SerializeToUtf8Bytes(settings);
         try { WriteAtomic(path, ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser)); }
@@ -80,26 +82,13 @@ internal static class TrackerPreferences
         path ??= Path.Combine(DirectoryPath, "calibrations.json");
         if (!File.Exists(path)) return [];
         var entries = JsonSerializer.Deserialize<SavedCalibration[]>(File.ReadAllBytes(path)) ?? [];
-        return entries.Where(x => x?.Console is not null)
+        // Old snapshots keyed only by slot cannot prove they belong to the same window.
+        return entries.Where(x => x?.Console is { Generation: > 0, StreamId.Length: > 0 })
             .GroupBy(x => x.Console).ToDictionary(group => group.Key, group => group.Last());
     }
 
     public static void SaveCalibrations(IEnumerable<SavedCalibration> settings, string? path = null) =>
         WriteAtomic(path ?? Path.Combine(DirectoryPath, "calibrations.json"), JsonSerializer.SerializeToUtf8Bytes(settings));
-
-    private static SavedConnection? LoadManagedConnection()
-    {
-        if (Environment.GetEnvironmentVariable("BM_TOOLS_MANAGED") != "1") return null;
-        var endpoint = Environment.GetEnvironmentVariable("BM_TOOLS_ENDPOINT") ?? "";
-        var read = Environment.GetEnvironmentVariable("BM_TOOLS_READ_KEY") ?? "";
-        var action = Environment.GetEnvironmentVariable("BM_TOOLS_ACTION_KEY") ?? "";
-        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var u) || !u.IsLoopback ||
-            u.Scheme is not ("http" or "https") || u.AbsolutePath != "/" || u.Query.Length != 0 ||
-            u.Fragment.Length != 0 || u.UserInfo.Length != 0 || read.Length < 32 ||
-            (action.Length != 0 && (action.Length < 32 || action == read)))
-            throw new InvalidOperationException("Invalid managed connection.");
-        return new(endpoint, read, action);
-    }
 
     private static void WriteAtomic(string path, byte[] bytes)
     {
@@ -116,3 +105,4 @@ internal static class TrackerPreferences
         }
     }
 }
+

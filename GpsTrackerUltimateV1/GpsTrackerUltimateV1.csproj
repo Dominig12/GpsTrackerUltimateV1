@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
@@ -12,7 +12,8 @@
 
 	<ItemGroup>
 	  <None Update="bm-tools-contract.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-	  <PackageReference Include="InterceptorTGUI.Sdk" Version="1.*" />
+	  <PackageReference Include="InterceptorTGUI.Sdk" Version="1.0.21" />
 	</ItemGroup>
 
 </Project>
+

@@ -1,8 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
-  <ItemGroup><PackageReference Include="InterceptorTGUI.Sdk" Version="1.0.0"/>
+  <ItemGroup><PackageReference Include="InterceptorTGUI.Sdk" Version="1.0.21"/>
     <Compile Include="../../GpsTrackerUltimateV1/TelepadMath.cs" Link="TelepadMath.cs"/>
     <Compile Include="../../GpsTrackerUltimateV1/GpsTracking.cs" Link="GpsTracking.cs"/>
     <Compile Include="../../GpsTrackerUltimateV1/TeleportWorkflow.cs" Link="TeleportWorkflow.cs"/>
+    <Compile Include="../../GpsTrackerUltimateV1/WindowSelection.cs" Link="WindowSelection.cs"/>
+    <Compile Include="../../GpsTrackerUltimateV1/TrackerPreferences.cs" Link="TrackerPreferences.cs"/>
+    <Compile Include="../../GpsTrackerUltimateV1/BmToolsProfile.cs" Link="BmToolsProfile.cs"/>
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0"/>
   </ItemGroup>
 </Project>
+

@@ -12,7 +12,7 @@ internal enum GpsTrackingState
     Located,
 }
 
-internal sealed class GpsTrackedTarget(StreamIdentity source, bool isSignal, string? tag)
+internal sealed class GpsTrackedTarget(CapturedWindow source, bool isSignal, string? tag)
 {
     private bool ambiguous;
 
@@ -21,7 +21,7 @@ internal sealed class GpsTrackedTarget(StreamIdentity source, bool isSignal, str
 
     public (GpsTrackingState State, Point3? Position) Locate(DatasetRecord<GpsReading>? reading)
     {
-        if (reading?.Identity != source || reading.Value.Powered != true)
+        if (reading is null || !source.Matches(reading) || reading.Value.Powered != true)
             return (GpsTrackingState.SourceUnavailable, null);
 
         if (!IsSignal)
@@ -47,3 +47,4 @@ internal sealed class GpsTrackedTarget(StreamIdentity source, bool isSignal, str
     public static Point3? GetPosition(Coordinates? value) =>
         value is { X: > 0, Y: > 0, Z: > 0 } ? new(value.X, value.Y, value.Z) : null;
 }
+
